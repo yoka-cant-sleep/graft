@@ -4,8 +4,15 @@ const Io = std.Io;
 const model = @import("../model.zig");
 const planner = @import("../planner.zig");
 const deployer = @import("../deployer.zig");
+const steam = @import("../steam.zig");
+const setup = @import("../setup.zig");
 const store_mod = @import("../store.zig");
 const term_mod = @import("term.zig");
+
+const Screen = enum {
+    game_menu,
+    game_detail,
+};
 
 const Tab = enum(u8) {
     files = 0,
@@ -17,25 +24,81 @@ const ConfirmAction = enum {
     none,
     deploy,
     purge,
+    bootstrap,
+};
+
+const CardRect = struct {
+    game_idx: usize,
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+
+    fn contains(self: CardRect, col: usize, row: usize) bool {
+        return col >= self.x1 and col <= self.x2 and row >= self.y1 and row <= self.y2;
+    }
+};
+
+const GameCardInfo = struct {
+    slug: []u8,
+    name: []u8,
+    engine: []u8,
+    strategy: []u8,
+    mod_count: usize,
+    enabled_count: usize,
+
+    fn deinit(self: *GameCardInfo, allocator: Allocator) void {
+        allocator.free(self.slug);
+        allocator.free(self.name);
+        allocator.free(self.engine);
+        allocator.free(self.strategy);
+        self.* = undefined;
+    }
 };
 
 pub fn run(
     io: Io,
     allocator: Allocator,
+    environ: *const std.process.Environ.Map,
     store: store_mod.Store,
     initial_game_slug: ?[]const u8,
 ) !void {
     var game_slugs = try store.listGameSlugs(allocator);
     defer store_mod.freeStringSlice(allocator, game_slugs);
 
+    var status_msg_buf: [256]u8 = undefined;
+    var status_msg: []const u8 = "Click a game card or press Enter to open | s: scan Steam | ?: help | q: quit";
+
+    // Auto-scan & import Steam games on first launch when no games are registered yet!
+    if (game_slugs.len == 0) {
+        if (steam.scanAndImportSteam(io, allocator, environ, store, false)) |imported| {
+            defer {
+                for (imported) |*g| g.deinit(allocator);
+                allocator.free(imported);
+            }
+            var added: usize = 0;
+            for (imported) |g| {
+                if (g.newly_added) added += 1;
+            }
+            if (added > 0) {
+                store_mod.freeStringSlice(allocator, game_slugs);
+                game_slugs = try store.listGameSlugs(allocator);
+                status_msg = std.fmt.bufPrint(&status_msg_buf, "Auto-imported {d} Steam game(s)! Click any game card or press Enter to open.", .{added}) catch "Auto-imported Steam games!";
+            }
+        } else |_| {}
+    }
+
     var term = try term_mod.Terminal.enterRaw(io);
     defer term.deinit();
 
+    // Start in the Game Icon Menu by default, unless user explicitly passed `--game <slug>`
+    var screen: Screen = .game_menu;
     var game_idx: usize = 0;
     if (initial_game_slug) |want| {
         for (game_slugs, 0..) |s, i| {
             if (std.mem.eql(u8, s, want)) {
                 game_idx = i;
+                screen = .game_detail;
                 break;
             }
         }
@@ -49,14 +112,15 @@ pub fn run(
     var filter_buf: std.ArrayList(u8) = .empty;
     defer filter_buf.deinit(allocator);
 
-    var status_msg_buf: [256]u8 = undefined;
-    var status_msg: []const u8 = "Ready. Press '?' for help, 'q' to quit.";
-
     var frame: Io.Writer.Allocating = .init(allocator);
     defer frame.deinit();
 
+    var card_rects: std.ArrayList(CardRect) = .empty;
+    defer card_rects.deinit(allocator);
+
     while (true) {
         frame.clearRetainingCapacity();
+        card_rects.clearRetainingCapacity();
         const size = term.getSize();
 
         if (game_slugs.len == 0) {
@@ -68,10 +132,22 @@ pub fn run(
                 .ctrl_c, .esc => break,
                 .char => |c| {
                     if (c == 'q') break;
-                    if (c == 'r') {
+                    if (c == 's' or c == 'r') {
+                        const imported = steam.scanAndImportSteam(io, allocator, environ, store, false) catch |err| {
+                            status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan failed: {s}", .{@errorName(err)}) catch "Scan failed";
+                            continue;
+                        };
+                        defer {
+                            for (imported) |*g| g.deinit(allocator);
+                            allocator.free(imported);
+                        }
                         store_mod.freeStringSlice(allocator, game_slugs);
                         game_slugs = try store.listGameSlugs(allocator);
-                        status_msg = "Rescanned games.";
+                        var added: usize = 0;
+                        for (imported) |g| if (g.newly_added) {
+                            added += 1;
+                        };
+                        status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan: +{d} new game(s) added ({d} total).", .{ added, game_slugs.len }) catch "Steam scan complete.";
                     }
                 },
                 else => {},
@@ -80,6 +156,122 @@ pub fn run(
         }
 
         if (game_idx >= game_slugs.len) game_idx = 0;
+
+        // ============================================================
+        // SCREEN 1: VISUAL GAME ICON LAUNCHER MENU (Clickable Grid!)
+        // ============================================================
+        if (screen == .game_menu) {
+            const cards = try loadGameCards(allocator, store, game_slugs);
+            defer {
+                for (cards) |*c| c.deinit(allocator);
+                allocator.free(cards);
+            }
+
+            const grid_cols = computeGridCols(size.cols);
+            try renderGameMenu(&frame.writer, allocator, size, cards, game_idx, grid_cols, show_help, status_msg, &card_rects);
+            term.flush(frame.written());
+
+            const key = (try term.readKey(200)) orelse continue;
+            if (show_help) {
+                show_help = false;
+                continue;
+            }
+
+            switch (key) {
+                .ctrl_c => break,
+                .enter => {
+                    screen = .game_detail;
+                    selected_mod = 0;
+                    filter_buf.clearRetainingCapacity();
+                    status_msg = "Click [< Games] or press Esc to switch games | Space toggle | d deploy | ? help";
+                },
+                .left => {
+                    if (game_idx > 0) game_idx -= 1;
+                },
+                .right => {
+                    if (game_idx + 1 < cards.len) game_idx += 1;
+                },
+                .up, .scroll_up => {
+                    if (game_idx >= grid_cols) game_idx -= grid_cols else if (game_idx > 0) game_idx -= 1;
+                },
+                .down, .scroll_down => {
+                    if (game_idx + grid_cols < cards.len) game_idx += grid_cols else if (game_idx + 1 < cards.len) game_idx += 1;
+                },
+                .mouse_click => |pos| {
+                    // Check if user clicked the top-right [Scan Steam] button (row 1)
+                    if (pos.row == 1 and pos.col >= @as(u16, @intCast(@max(size.cols, 20) - 16))) {
+                        const imported = steam.scanAndImportSteam(io, allocator, environ, store, false) catch continue;
+                        defer {
+                            for (imported) |*g| g.deinit(allocator);
+                            allocator.free(imported);
+                        }
+                        store_mod.freeStringSlice(allocator, game_slugs);
+                        game_slugs = try store.listGameSlugs(allocator);
+                        var added: usize = 0;
+                        for (imported) |g| if (g.newly_added) {
+                            added += 1;
+                        };
+                        status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan: +{d} new game(s) ({d} total).", .{ added, game_slugs.len }) catch "Scanned.";
+                        continue;
+                    }
+                    // Check if user clicked any Game Card -> select & enter it!
+                    for (card_rects.items) |rect| {
+                        if (rect.contains(pos.col, pos.row)) {
+                            game_idx = rect.game_idx;
+                            screen = .game_detail;
+                            selected_mod = 0;
+                            filter_buf.clearRetainingCapacity();
+                            status_msg = "Click [< Games] or press Esc to switch games | Space toggle | d deploy | ? help";
+                            break;
+                        }
+                    }
+                },
+                .char => |c| switch (c) {
+                    'q' => break,
+                    '?' => show_help = true,
+                    'h' => if (game_idx > 0) {
+                        game_idx -= 1;
+                    },
+                    'l' => if (game_idx + 1 < cards.len) {
+                        game_idx += 1;
+                    },
+                    'k' => if (game_idx >= grid_cols) {
+                        game_idx -= grid_cols;
+                    } else if (game_idx > 0) {
+                        game_idx -= 1;
+                    },
+                    'j' => if (game_idx + grid_cols < cards.len) {
+                        game_idx += grid_cols;
+                    } else if (game_idx + 1 < cards.len) {
+                        game_idx += 1;
+                    },
+                    's', 'r' => {
+                        const imported = steam.scanAndImportSteam(io, allocator, environ, store, false) catch |err| {
+                            status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan failed: {s}", .{@errorName(err)}) catch "Scan failed";
+                            continue;
+                        };
+                        defer {
+                            for (imported) |*g| g.deinit(allocator);
+                            allocator.free(imported);
+                        }
+                        store_mod.freeStringSlice(allocator, game_slugs);
+                        game_slugs = try store.listGameSlugs(allocator);
+                        var added: usize = 0;
+                        for (imported) |g| if (g.newly_added) {
+                            added += 1;
+                        };
+                        status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan: +{d} new game(s) imported ({d} total).", .{ added, game_slugs.len }) catch "Steam scan complete.";
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+            continue;
+        }
+
+        // ============================================================
+        // SCREEN 2: SELECTED GAME MOD MANAGER VIEW
+        // ============================================================
         const active_slug = game_slugs[game_idx];
 
         const parsed_game = try store.loadGame(allocator, active_slug);
@@ -92,7 +284,6 @@ pub fn run(
         defer prof_entries.deinit(allocator);
         try prof_entries.appendSlice(allocator, parsed_prof.value.mods);
 
-        // Load all ModMeta for active game
         const mod_ids = try store.listModIds(allocator, active_slug);
         defer store_mod.freeStringSlice(allocator, mod_ids);
 
@@ -110,7 +301,6 @@ pub fn run(
             try mods_map.put(allocator, pm.value.id, pm.value);
         }
 
-        // Build filtered index view
         var visible_indices: std.ArrayList(usize) = .empty;
         defer visible_indices.deinit(allocator);
         for (prof_entries.items, 0..) |entry, idx| {
@@ -147,10 +337,15 @@ pub fn run(
         var plan = try planner.computeDeployPlan(allocator, game.deploy_method, current_profile, &mods_map, manifest_opt);
         defer plan.deinit(allocator);
 
+        const cols: usize = @max(size.cols, 40);
+        const left_w: usize = @max((cols * 45) / 100, 22);
+        const setup_status = setup.inspectSetupStatus(io, allocator, game);
+
         try renderMain(
             &frame.writer,
             size,
             game,
+            setup_status,
             current_profile,
             visible_indices.items,
             selected_mod,
@@ -195,6 +390,14 @@ pub fn run(
                             status_msg = std.fmt.bufPrint(&status_msg_buf, "Purged {d} managed files, restored {d} vanilla backups.", .{
                                 sum.removed, sum.restored,
                             }) catch "Purged.";
+                        } else if (confirm == .bootstrap) {
+                            var outcome = setup.bootstrapGame(io, allocator, store, game, null) catch |err| {
+                                status_msg = std.fmt.bufPrint(&status_msg_buf, "Setup failed: {s}", .{@errorName(err)}) catch "Setup failed";
+                                confirm = .none;
+                                continue;
+                            };
+                            defer outcome.deinit(allocator);
+                            status_msg = std.fmt.bufPrint(&status_msg_buf, "{s}", .{outcome.message}) catch "Setup complete!";
                         }
                         confirm = .none;
                     } else {
@@ -213,17 +416,11 @@ pub fn run(
 
         if (filter_mode) {
             switch (key) {
-                .esc, .enter => {
-                    filter_mode = false;
-                },
-                .backspace => {
-                    _ = filter_buf.pop();
-                },
+                .esc, .enter => filter_mode = false,
+                .backspace => _ = filter_buf.pop(),
                 .ctrl_c => break,
                 .char => |c| {
-                    if (filter_buf.items.len < 64) {
-                        try filter_buf.append(allocator, c);
-                    }
+                    if (filter_buf.items.len < 64) try filter_buf.append(allocator, c);
                 },
                 else => {},
             }
@@ -232,17 +429,68 @@ pub fn run(
 
         switch (key) {
             .ctrl_c => break,
-            .up => {
+            .esc => {
+                screen = .game_menu;
+                status_msg = "Click a game card or press Enter to open | s: scan Steam | ?: help | q: quit";
+            },
+            .up, .scroll_up => {
                 if (selected_mod > 0) selected_mod -= 1;
             },
-            .down => {
+            .down, .scroll_down => {
                 if (selected_mod + 1 < visible_indices.items.len) selected_mod += 1;
             },
             .tab => {
                 active_tab = @enumFromInt((@intFromEnum(active_tab) + 1) % 3);
             },
+            .mouse_click => |pos| {
+                // Click "[< Games]" button on top-left of row 1
+                if (pos.row == 1 and pos.col <= 12) {
+                    screen = .game_menu;
+                    status_msg = "Click a game card or press Enter to open | s: scan Steam | ?: help | q: quit";
+                    continue;
+                }
+                // Click "[B: Install BepInEx / Create Paks Dir]" button on top-right of row 1
+                if (pos.row == 1 and pos.col >= @as(u16, @intCast(cols -| (setup_status.action_label.len + 7)))) {
+                    confirm = .bootstrap;
+                    continue;
+                }
+                // Click inspector tabs on row 2 (right pane)
+                if (pos.row == 2 and pos.col > left_w + 1) {
+                    const rel_x = pos.col - (left_w + 1);
+                    if (rel_x <= 11) {
+                        active_tab = .files;
+                    } else if (rel_x <= 28) {
+                        active_tab = .conflicts;
+                    } else {
+                        active_tab = .diff;
+                    }
+                    continue;
+                }
+                // Click a mod row in the left pane (rows 3+)
+                if (pos.row >= 3 and pos.col <= left_w) {
+                    const row_idx = pos.row - 3;
+                    if (row_idx < visible_indices.items.len) {
+                        if (selected_mod == row_idx and pos.col <= 5) {
+                            // Clicking the checkbox toggles mod enable/disable
+                            const real_idx = visible_indices.items[selected_mod];
+                            prof_entries.items[real_idx].enabled = !prof_entries.items[real_idx].enabled;
+                            try store.saveProfile(allocator, active_slug, .{
+                                .name = game.active_profile,
+                                .mods = prof_entries.items,
+                            });
+                            status_msg = "Toggled mod state. Press 'd' to deploy.";
+                        } else {
+                            selected_mod = row_idx;
+                        }
+                    }
+                }
+            },
             .char => |c| switch (c) {
                 'q' => break,
+                'b', 'g' => {
+                    screen = .game_menu;
+                    status_msg = "Click a game card or press Enter to open | s: scan Steam | ?: help | q: quit";
+                },
                 '?' => show_help = true,
                 '/' => {
                     filter_mode = true;
@@ -290,21 +538,25 @@ pub fn run(
                         status_msg = "Moved mod later in load order (higher priority).";
                     }
                 },
-                'd' => {
-                    confirm = .deploy;
-                },
-                'u' => {
-                    confirm = .purge;
-                },
-                'g' => {
-                    if (game_slugs.len > 1) {
-                        game_idx = (game_idx + 1) % game_slugs.len;
-                        selected_mod = 0;
-                        filter_buf.clearRetainingCapacity();
-                        status_msg = "Switched active game.";
-                    } else {
-                        status_msg = "Only one game registered. Add more via 'graft game add'.";
+                'd' => confirm = .deploy,
+                'u' => confirm = .purge,
+                'B' => confirm = .bootstrap,
+                's' => {
+                    const imported = steam.scanAndImportSteam(io, allocator, environ, store, false) catch |err| {
+                        status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan failed: {s}", .{@errorName(err)}) catch "Scan failed";
+                        continue;
+                    };
+                    defer {
+                        for (imported) |*g| g.deinit(allocator);
+                        allocator.free(imported);
                     }
+                    store_mod.freeStringSlice(allocator, game_slugs);
+                    game_slugs = try store.listGameSlugs(allocator);
+                    var added: usize = 0;
+                    for (imported) |g| if (g.newly_added) {
+                        added += 1;
+                    };
+                    status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan: +{d} new game(s) imported ({d} total).", .{ added, game_slugs.len }) catch "Steam scan complete.";
                 },
                 'p' => {
                     const profs = try store.listProfiles(allocator, active_slug);
@@ -334,13 +586,313 @@ pub fn run(
     }
 }
 
+fn loadGameCards(allocator: Allocator, store: store_mod.Store, slugs: []const []u8) ![]GameCardInfo {
+    var out: std.ArrayList(GameCardInfo) = .empty;
+    errdefer {
+        for (out.items) |*c| c.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    for (slugs) |slug| {
+        const pg = store.loadGame(allocator, slug) catch continue;
+        defer pg.deinit();
+        const g = pg.value;
+
+        var total_mods: usize = 0;
+        var enabled_mods: usize = 0;
+        if (store.loadProfile(allocator, slug, g.active_profile)) |pp| {
+            defer pp.deinit();
+            total_mods = pp.value.mods.len;
+            for (pp.value.mods) |e| {
+                if (e.enabled) enabled_mods += 1;
+            }
+        } else |_| {}
+
+        try out.append(allocator, .{
+            .slug = try allocator.dupe(u8, g.slug),
+            .name = try allocator.dupe(u8, g.name),
+            .engine = try allocator.dupe(u8, g.engine),
+            .strategy = try allocator.dupe(u8, g.mod_strategy),
+            .mod_count = total_mods,
+            .enabled_count = enabled_mods,
+        });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const card_w: usize = 28;
+const card_h: usize = 9;
+const card_gap_x: usize = 2;
+const card_gap_y: usize = 1;
+
+fn computeGridCols(term_cols: u16) usize {
+    const usable: usize = if (term_cols > 4) term_cols - 4 else 28;
+    const per_row = (usable + card_gap_x) / (card_w + card_gap_x);
+    return @max(per_row, 1);
+}
+
+const EngineArt = struct {
+    color: []const u8,
+    line1: []const u8,
+    line2: []const u8,
+    line3: []const u8,
+    badge: []const u8,
+};
+
+fn engineIconArt(eng: []const u8) EngineArt {
+    if (std.mem.eql(u8, eng, "unreal4")) return .{
+        .color = "\x1b[1;36m",
+        .line1 = "  ╔═══╗  ",
+        .line2 = "  ║ U4║  ",
+        .line3 = "  ╚═╦═╝  ",
+        .badge = "Unreal Engine 4",
+    };
+    if (std.mem.eql(u8, eng, "unreal5")) return .{
+        .color = "\x1b[1;96m",
+        .line1 = "  ╔═══╗  ",
+        .line2 = "  ║ U5║  ",
+        .line3 = "  ╚═╦═╝  ",
+        .badge = "Unreal Engine 5",
+    };
+    if (std.mem.startsWith(u8, eng, "unity")) return .{
+        .color = "\x1b[1;35m",
+        .line1 = "   ╱▲╲   ",
+        .line2 = "  ◀ █ ▶  ",
+        .line3 = "   ╲▼╱   ",
+        .badge = if (std.mem.eql(u8, eng, "unity-il2cpp")) "Unity IL2CPP" else "Unity Mono",
+    };
+    if (std.mem.eql(u8, eng, "rage-gtav")) return .{
+        .color = "\x1b[1;33m",
+        .line1 = "  ★ ★ ★  ",
+        .line2 = "  [GTA]  ",
+        .line3 = "  ═DLL═  ",
+        .badge = "RAGE (GTA V)",
+    };
+    if (std.mem.eql(u8, eng, "creation")) return .{
+        .color = "\x1b[1;32m",
+        .line1 = "  ╭───╮  ",
+        .line2 = "  │ ✦ │  ",
+        .line3 = "  ╰─┬─╯  ",
+        .badge = "Creation Engine",
+    };
+    if (std.mem.eql(u8, eng, "redengine4")) return .{
+        .color = "\x1b[1;31m",
+        .line1 = "  ▛▀▀▀▜  ",
+        .line2 = "  ▌RED▐  ",
+        .line3 = "  ▙▄▄▄▟  ",
+        .badge = "REDengine 4",
+    };
+    if (std.mem.eql(u8, eng, "source")) return .{
+        .color = "\x1b[1;93m",
+        .line1 = "  ╭───╮  ",
+        .line2 = "  │ λ │  ",
+        .line3 = "  ╰───╯  ",
+        .badge = "Source Engine",
+    };
+    if (std.mem.eql(u8, eng, "godot")) return .{
+        .color = "\x1b[1;34m",
+        .line1 = "  ▛▀▄▀▜  ",
+        .line2 = "  ▌● ●▐  ",
+        .line3 = "  ╰───╯  ",
+        .badge = "Godot Engine",
+    };
+    return .{
+        .color = "\x1b[1;37m",
+        .line1 = "  ┌───┐  ",
+        .line2 = "  │ ◈ │  ",
+        .line3 = "  └───┘  ",
+        .badge = "Generic Game",
+    };
+}
+
+fn renderGameMenu(
+    writer: *Io.Writer,
+    allocator: Allocator,
+    size: term_mod.Size,
+    cards: []const GameCardInfo,
+    selected_idx: usize,
+    grid_cols: usize,
+    show_help: bool,
+    status_msg: []const u8,
+    card_rects: *std.ArrayList(CardRect),
+) !void {
+    const cols: usize = @max(size.cols, 40);
+    const rows: usize = @max(size.rows, 14);
+
+    try writer.writeAll("\x1b[2J\x1b[H");
+
+    // Row 1: Top Header Bar with clickable [Scan Steam] button on the right
+    const btn = " [s: Scan Steam] ";
+    const title_w = if (cols > btn.len) cols - btn.len else cols;
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, " graft  |  Game Library ({d} game{s})  |  Click any game icon to open", .{
+        cards.len,
+        if (cards.len == 1) "" else "s",
+    }) catch " graft | Game Library";
+
+    try writer.writeAll("\x1b[1;30;46m");
+    try term_mod.writeClipped(writer, hdr, title_w);
+    if (cols > btn.len) {
+        try writer.writeAll("\x1b[1;37;44m");
+        try writer.writeAll(btn);
+    }
+    try writer.writeAll("\x1b[0m");
+
+    if (show_help) {
+        try term_mod.moveTo(writer, 4, 4);
+        try writer.writeAll("\x1b[1;36mGame Library Menu Controls:\x1b[0m");
+        const lines = [_][]const u8{
+            "  Left-Click a game card     Open that game's mod manager",
+            "  h/j/k/l or Arrow keys      Navigate game grid",
+            "  Enter                      Open selected game",
+            "  s (or click Scan Steam)    Scan Steam & auto-add new games",
+            "  q / Ctrl-C                 Quit graft",
+            "  (Press any key to close help)",
+        };
+        for (lines, 0..) |ln, i| {
+            try term_mod.moveTo(writer, 6 + i, 4);
+            try writer.writeAll(ln);
+        }
+    } else {
+        const start_col: usize = 3;
+        const start_row: usize = 3;
+
+        for (cards, 0..) |card, idx| {
+            const gcol = idx % grid_cols;
+            const grow = idx / grid_cols;
+            const x1 = start_col + gcol * (card_w + card_gap_x);
+            const y1 = start_row + grow * (card_h + card_gap_y);
+            const x2 = x1 + card_w - 1;
+            const y2 = y1 + card_h - 1;
+
+            if (y2 >= rows) break; // Keep footer unobstructed
+            if (x2 > cols) continue;
+
+            try card_rects.append(allocator, .{
+                .game_idx = idx,
+                .x1 = x1,
+                .y1 = y1,
+                .x2 = x2,
+                .y2 = y2,
+            });
+
+            const is_sel = (idx == selected_idx);
+            const art = engineIconArt(card.engine);
+            const border_style = if (is_sel) "\x1b[1;36m" else "\x1b[2;37m";
+            const inner_w = card_w - 2;
+
+            // Top border
+            try term_mod.moveTo(writer, y1, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┏" else "┌");
+            var b: usize = 0;
+            while (b < inner_w) : (b += 1) {
+                try writer.writeAll(if (is_sel) "━" else "─");
+            }
+            try writer.writeAll(if (is_sel) "┓" else "┐");
+            try writer.writeAll("\x1b[0m");
+
+            // Icon rows (3 lines centered)
+            const icon_lines = [_][]const u8{ art.line1, art.line2, art.line3 };
+            for (icon_lines, 0..) |il, li| {
+                try term_mod.moveTo(writer, y1 + 1 + li, x1);
+                try writer.writeAll(border_style);
+                try writer.writeAll(if (is_sel) "┃" else "│");
+                try writer.writeAll("\x1b[0m");
+                if (is_sel) try writer.writeAll("\x1b[48;5;236m");
+                try writer.writeAll(art.color);
+                // Center 9-col icon inside inner_w (26 cols) -> 8 spaces left, 9 icon, 9 spaces right
+                try writer.splatByteAll(' ', 8);
+                try writer.writeAll(il);
+                try writer.splatByteAll(' ', inner_w - 17);
+                try writer.writeAll("\x1b[0m");
+                try writer.writeAll(border_style);
+                try writer.writeAll(if (is_sel) "┃" else "│");
+                try writer.writeAll("\x1b[0m");
+            }
+
+            // Divider inside card
+            try term_mod.moveTo(writer, y1 + 4, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┣" else "├");
+            b = 0;
+            while (b < inner_w) : (b += 1) {
+                try writer.writeAll("─");
+            }
+            try writer.writeAll(if (is_sel) "┫" else "┤");
+            try writer.writeAll("\x1b[0m");
+
+            // Row 5: Game Name
+            try term_mod.moveTo(writer, y1 + 5, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+            if (is_sel) try writer.writeAll("\x1b[1;97;48;5;236m") else try writer.writeAll("\x1b[1m");
+            try writer.writeByte(' ');
+            try term_mod.writeClipped(writer, card.name, inner_w - 1);
+            try writer.writeAll("\x1b[0m");
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+
+            // Row 6: Engine badge
+            try term_mod.moveTo(writer, y1 + 6, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+            if (is_sel) try writer.writeAll("\x1b[48;5;236m");
+            try writer.writeAll(art.color);
+            try writer.writeByte(' ');
+            try term_mod.writeClipped(writer, art.badge, inner_w - 1);
+            try writer.writeAll("\x1b[0m");
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+
+            // Row 7: Mod count + strategy
+            var meta_buf: [64]u8 = undefined;
+            const meta_str = std.fmt.bufPrint(&meta_buf, "{d}/{d} mods | {s}", .{
+                card.enabled_count, card.mod_count, card.strategy,
+            }) catch "";
+            try term_mod.moveTo(writer, y1 + 7, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+            if (is_sel) try writer.writeAll("\x1b[2;48;5;236m") else try writer.writeAll("\x1b[2m");
+            try writer.writeByte(' ');
+            try term_mod.writeClipped(writer, meta_str, inner_w - 1);
+            try writer.writeAll("\x1b[0m");
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┃" else "│");
+            try writer.writeAll("\x1b[0m");
+
+            // Bottom border
+            try term_mod.moveTo(writer, y2, x1);
+            try writer.writeAll(border_style);
+            try writer.writeAll(if (is_sel) "┗" else "└");
+            b = 0;
+            while (b < inner_w) : (b += 1) {
+                try writer.writeAll(if (is_sel) "━" else "─");
+            }
+            try writer.writeAll(if (is_sel) "┛" else "┘");
+            try writer.writeAll("\x1b[0m");
+        }
+    }
+
+    // Footer bar
+    try term_mod.moveTo(writer, rows, 1);
+    try writer.writeAll("\x1b[7m");
+    try term_mod.writeClipped(writer, status_msg, cols);
+    try writer.writeAll("\x1b[0m");
+}
+
 fn renderEmptyState(writer: *Io.Writer, size: term_mod.Size, status_msg: []const u8) !void {
     try writer.writeAll("\x1b[2J\x1b[H");
     try writer.writeAll("\x1b[1;36m graft \x1b[0m\x1b[2m— Linux-Native Mod Manager (Zig)\x1b[0m\r\n\r\n");
-    try writer.writeAll("  No games are registered yet.\r\n\r\n");
-    try writer.writeAll("  Get started from the CLI:\r\n");
+    try writer.writeAll("  No Steam or custom games were found automatically.\r\n\r\n");
+    try writer.writeAll("  Press 's' to scan Steam & auto-import games, or add one via CLI:\r\n");
     try writer.writeAll("    graft game scan\r\n");
-    try writer.writeAll("    graft game add \"My Game\" --dir /path/to/game --mod-subdir Data\r\n");
+    try writer.writeAll("    graft game add \"My Game\" --dir /path/to/game\r\n");
     try writer.writeAll("    graft mod install ./cool-mod.zip --game my-game --enable\r\n");
     try term_mod.moveTo(writer, size.rows, 1);
     try writer.writeAll("\x1b[7m");
@@ -352,6 +904,7 @@ fn renderMain(
     writer: *Io.Writer,
     size: term_mod.Size,
     game: model.Game,
+    setup_status: setup.SetupStatus,
     profile: model.Profile,
     visible_indices: []const usize,
     selected_mod: usize,
@@ -368,26 +921,40 @@ fn renderMain(
     const cols: usize = @max(size.cols, 40);
     const rows: usize = @max(size.rows, 12);
 
-    try writer.writeAll("\x1b[H");
+    try writer.writeAll("\x1b[2J\x1b[H");
 
-    // Row 1: Header Bar
+    // Row 1: Header Bar with clickable "[< Games]" on left and "[B: <Setup>]" on right
+    const back_btn = " [< Games] ";
+    var setup_btn_buf: [64]u8 = undefined;
+    const setup_btn = std.fmt.bufPrint(&setup_btn_buf, " [B: {s}] ", .{setup_status.action_label}) catch " [B: Setup] ";
+    const rem_w = if (cols > back_btn.len + setup_btn.len) cols - back_btn.len - setup_btn.len else 0;
     var hdr_buf: [256]u8 = undefined;
-    const sync_str = if (plan.hasChanges()) "PENDING CHANGES" else "SYNCED";
-    const hdr = std.fmt.bufPrint(&hdr_buf, " graft | {s} [{s}/{s}] | Profile: {s} | {s} ", .{
+    const sync_str = if (plan.hasChanges()) "PENDING" else "SYNCED";
+    const hdr = std.fmt.bufPrint(&hdr_buf, " {s} [{s}/{s}] | {s} | {s} ", .{
         game.name,
         game.engine,
         game.mod_strategy,
         profile.name,
         sync_str,
     }) catch " graft ";
+
+    try writer.writeAll("\x1b[1;37;44m");
+    try writer.writeAll(back_btn);
     try writer.writeAll("\x1b[1;30;46m");
-    try term_mod.writeClipped(writer, hdr, cols);
+    try term_mod.writeClipped(writer, hdr, rem_w);
+    if (cols > back_btn.len + setup_btn.len) {
+        if (setup_status.ready) {
+            try writer.writeAll("\x1b[1;30;42m");
+        } else {
+            try writer.writeAll("\x1b[1;30;43m");
+        }
+        try writer.writeAll(setup_btn);
+    }
     try writer.writeAll("\x1b[0m");
 
-    // Layout split: left 45%, divider 1 col, right remainder
     const left_w: usize = @max((cols * 45) / 100, 22);
     const right_w: usize = cols - left_w - 1;
-    const body_rows: usize = rows - 3; // header + subheader + footer
+    const body_rows: usize = rows - 3;
 
     // Row 2: Column Headers
     try term_mod.moveTo(writer, 2, 1);
@@ -419,18 +986,15 @@ fn renderMain(
     try term_mod.writeClipped(writer, right_hdr, right_w);
     try writer.writeAll("\x1b[0m");
 
-    // Determine currently selected mod metadata
     const sel_mod_id: ?[]const u8 = if (visible_indices.len > 0)
         profile.mods[visible_indices[selected_mod]].mod_id
     else
         null;
 
-    // Body rows
     var r: usize = 0;
     while (r < body_rows) : (r += 1) {
         try term_mod.moveTo(writer, 3 + r, 1);
 
-        // Left pane: mod entry
         if (r < visible_indices.len) {
             const real_idx = visible_indices[r];
             const entry = profile.mods[real_idx];
@@ -465,7 +1029,7 @@ fn renderMain(
             }
         } else if (r == 0 and visible_indices.len == 0) {
             try writer.writeAll("\x1b[2m");
-            try term_mod.writeClipped(writer, " (no mods installed)", left_w);
+            try term_mod.writeClipped(writer, " (no mods installed yet)", left_w);
             try writer.writeAll("\x1b[0m");
         } else {
             try writer.splatByteAll(' ', left_w);
@@ -473,23 +1037,25 @@ fn renderMain(
 
         try writer.writeAll("│");
 
-        // Right pane: inspector content
         var rbuf: [256]u8 = undefined;
         var rline: []const u8 = "";
         var rstyle: []const u8 = "";
 
         if (show_help) {
             const help_lines = [_][]const u8{
-                " Keybindings:",
-                "   j / k, Up / Down  Navigate mods",
-                "   J / K             Move mod lower / higher priority",
-                "   Space             Enable / disable selected mod",
-                "   1 / 2 / 3 / Tab   Switch Inspector tab",
-                "   d                 Deploy active profile",
-                "   u                 Purge game back to vanilla",
-                "   g / p             Cycle active game / profile",
-                "   /                 Filter mods by name",
-                "   q                 Quit",
+                " Keybindings & Mouse:",
+                "   Click [< Games] / Esc / g   Back to Game Icon Menu",
+                "   j / k / Up / Down / Click   Select mod",
+                "   J / K                       Move mod lower / higher priority",
+                "   Space / Click [x]           Enable / disable selected mod",
+                "   1 / 2 / 3 / Tab / Click     Switch Inspector tab",
+                "   d                           Deploy active profile",
+                "   u                           Purge game back to vanilla",
+                "   B / Click top-right button  Install BepInEx or Create Unreal Paks/~mods",
+                "   p                           Cycle active profile",
+                "   s                           Scan Steam for new games",
+                "   /                           Filter mods by name",
+                "   q                           Quit",
                 "   (Press any key to close help)",
             };
             if (r < help_lines.len) rline = help_lines[r];
@@ -508,6 +1074,20 @@ fn renderMain(
                         }
                     } else if (r == 0) {
                         rline = " Select a mod to inspect staged files.";
+                    } else if (r == 2) {
+                        rline = std.fmt.bufPrint(&rbuf, " Loader     : {s}", .{setup_status.summary}) catch "";
+                        rstyle = if (setup_status.ready) "\x1b[1;32m" else "\x1b[1;33m";
+                    } else if (r == 3) {
+                        rline = std.fmt.bufPrint(&rbuf, " Install dir: {s}", .{game.install_dir}) catch "";
+                        rstyle = "\x1b[2m";
+                    } else if (r == 4) {
+                        rline = std.fmt.bufPrint(&rbuf, " Mod target : {s}", .{if (game.mod_subdir.len == 0) "." else game.mod_subdir}) catch "";
+                        rstyle = "\x1b[2m";
+                    } else if (r == 5) {
+                        if (game.launch_hint) |hint| {
+                            rline = std.fmt.bufPrint(&rbuf, " Launch hint: {s}", .{hint}) catch "";
+                            rstyle = "\x1b[33m";
+                        }
                     }
                 },
                 .conflicts => {
@@ -556,9 +1136,11 @@ fn renderMain(
 
     // Bottom status / confirmation bar
     try term_mod.moveTo(writer, rows, 1);
+    var confirm_buf: [160]u8 = undefined;
     const footer = switch (confirm) {
         .deploy => " CONFIRM DEPLOY: Apply active profile to game directory? [y/N] ",
         .purge => " CONFIRM PURGE: Remove all deployed mods and restore vanilla backups? [y/N] ",
+        .bootstrap => std.fmt.bufPrint(&confirm_buf, " CONFIRM SETUP: {s} for '{s}'? [y/N] ", .{ setup_status.action_label, game.name }) catch " CONFIRM SETUP? [y/N] ",
         .none => status_msg,
     };
     if (confirm != .none) {

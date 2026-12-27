@@ -3,6 +3,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = std.Io.Dir;
 const store_mod = @import("store.zig");
+const paths = @import("paths.zig");
+const presets = @import("presets.zig");
+const engine = @import("engine.zig");
+const model = @import("model.zig");
 
 pub const DiscoveredGame = struct {
     app_id: u32,
@@ -353,6 +357,107 @@ pub fn scanLibraryRoots(io: Io, allocator: Allocator, library_roots: []const []c
     }
 
     return games.toOwnedSlice(allocator);
+}
+
+pub const ImportedSteamGame = struct {
+    app_id: u32,
+    slug: []u8,
+    name: []u8,
+    engine_label: []const u8,
+    install_dir: []u8,
+    newly_added: bool,
+
+    pub fn deinit(self: *ImportedSteamGame, allocator: Allocator) void {
+        allocator.free(self.slug);
+        allocator.free(self.name);
+        allocator.free(self.install_dir);
+        self.* = undefined;
+    }
+};
+
+/// Scans Linux Steam libraries, detects each game's engine, and registers any games
+/// not already present in `store` (unless `dry_run` is true). Existing games are preserved untouched.
+pub fn scanAndImportSteam(
+    io: Io,
+    allocator: Allocator,
+    environ: *const std.process.Environ.Map,
+    store: store_mod.Store,
+    dry_run: bool,
+) ![]ImportedSteamGame {
+    const found = try scanSystemSteam(io, allocator, environ);
+    defer {
+        for (found) |*g| g.deinit(allocator);
+        allocator.free(found);
+    }
+
+    // Load existing game slugs & app IDs so we never clobber user settings/profiles.
+    const existing_slugs = try store.listGameSlugs(allocator);
+    defer store_mod.freeStringSlice(allocator, existing_slugs);
+
+    var existing_app_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer existing_app_ids.deinit(allocator);
+    for (existing_slugs) |eslug| {
+        if (store.loadGame(allocator, eslug)) |gp| {
+            defer gp.deinit();
+            if (gp.value.steam_app_id) |aid| {
+                try existing_app_ids.put(allocator, aid, {});
+            }
+        } else |_| {}
+    }
+
+    var results: std.ArrayList(ImportedSteamGame) = .empty;
+    errdefer {
+        for (results.items) |*r| r.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    for (found) |dg| {
+        const preset = presets.findBySteamAppId(dg.app_id);
+        var det = try engine.detectGameEngine(io, allocator, dg.install_dir);
+        defer det.deinit(allocator);
+        const strat = det.strategies[0];
+
+        const slug = if (preset) |p| try allocator.dupe(u8, p.slug) else try paths.slugify(allocator, dg.name);
+        errdefer allocator.free(slug);
+
+        var already_exists = existing_app_ids.contains(dg.app_id);
+        if (!already_exists) {
+            for (existing_slugs) |es| {
+                if (std.mem.eql(u8, es, slug)) {
+                    already_exists = true;
+                    break;
+                }
+            }
+        }
+
+        if (!already_exists and !dry_run) {
+            try store.saveGame(allocator, .{
+                .slug = slug,
+                .name = dg.name,
+                .install_dir = dg.install_dir,
+                .mod_subdir = if (preset) |p| p.mod_subdir else strat.mod_subdir,
+                .engine = det.engine.id(),
+                .mod_strategy = strat.id,
+                .launch_hint = strat.launch_hint,
+                .steam_app_id = dg.app_id,
+                .proton_prefix = dg.proton_prefix,
+                .deploy_method = if (preset) |p| p.deploy_method else strat.deploy_method,
+                .active_profile = "default",
+            });
+            try existing_app_ids.put(allocator, dg.app_id, {});
+        }
+
+        try results.append(allocator, .{
+            .app_id = dg.app_id,
+            .slug = slug,
+            .name = try allocator.dupe(u8, dg.name),
+            .engine_label = det.engine.label(),
+            .install_dir = try allocator.dupe(u8, dg.install_dir),
+            .newly_added = !already_exists,
+        });
+    }
+
+    return results.toOwnedSlice(allocator);
 }
 
 fn appendUnique(allocator: Allocator, list: *std.ArrayList([]u8), value: []const u8) !void {

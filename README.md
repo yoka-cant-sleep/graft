@@ -42,42 +42,39 @@ Most mod managers force Linux gamers through Wine/Proton wrappers, Electron bloa
 
 ## Screenshots
 
-> Add your screenshots to [`assets/screenshots/`](assets/screenshots/) (for example `tui-main.png` and `engine-detect.png`) and uncomment the lines below!
-
-<!--
 <p align="center">
-  <img src="assets/screenshots/tui-main.png" alt="graft TUI showing mods and live conflict resolution" width="90%"/>
+  <img src="assets/screenshots/2026-12-27_14-42-40.png" alt="graft clickable Game Library icon grid" width="90%"/>
+  <br/>
+  <em>Clickable Game Library — auto-discovered Steam games with engine emblems &amp; mouse support</em>
 </p>
-<p align="center">
-  <img src="assets/screenshots/engine-detect.png" alt="graft game engine detection and GTA V / Unreal 4 strategies" width="90%"/>
-</p>
--->
 
-```text
- graft | Skyrim SE [creation/creation-data] | Profile: Overhaul | PENDING CHANGES
- Mods (3/4 enabled)                       │  1:Files  [2:Conflicts(1)]  3:Diff(3)
- [x] 01 SkyUI 5.2                         │ ! textures/clutter/barrel01.dds
- [x] 02 SMIM Meshes (!1)                  │   winner: noble-textures (overrides 1 mod(s))
- [x] 03 Noble Textures (!1)               │
- [ ] 04 Vanilla Tweaks                    │
-──────────────────────────────────────────┴─────────────────────────────────────────
- Ready. j/k move | J/K reorder | Space toggle | d deploy | u purge | ? help | q quit
-```
+<p align="center">
+  <img src="assets/screenshots/2026-12-27_15-02-45.png" alt="graft mod manager view with Unreal 4 Paks setup and live conflict inspector" width="90%"/>
+  <br/>
+  <em>Game Mod View — live conflict inspector, load-order controls, and one-click engine setup (<code>[B: Verify Paks Dir]</code>)</em>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/2026-12-27_15-02-14.png" alt="graft fast CLI archive extraction with engine-aware hints" width="82%"/>
+  <br/>
+  <em>Fast pure-Zig CLI — extracting a 6,490-file mod archive with engine-aware strategy hints</em>
+</p>
 
 ---
 
-## Engine Auto-Detection
+## Engine Auto-Detection & One-Click Bootstrap
 
-Run `graft game detect <dir>` or `graft game add` and `graft` inspects the game directory, identifies the engine, and **prompts you to pick how you want to mod it**:
+Run `graft game detect <dir>`, `graft game setup <slug>`, or click the **`[B: Setup]`** button inside the TUI—`graft` identifies the engine, asks how you want to mod it, and automatically installs the loader or creates the exact directory hierarchy:
 
-| Engine | Auto-Detected Signatures | Modding Strategies Offered | Proton / Wine Hint |
+| Engine | Auto-Detected Signatures | Modding Strategies & One-Click Setup (`graft game setup`) | Proton / Wine Hint |
 |---|---|---|---|
-| **Unreal Engine 4 / 5** | `<Game>/Content/Paks/*.pak` / `.utoc` IoStore | **Pak Modding** (`Content/Paks/~mods`, `.pak`/`.ucas`/`.utoc` only) or **UE4SS** (`Binaries/Win64/Mods`) | `WINEDLLOVERRIDES="dwmapi=n,b"` (UE4SS) |
-| **RAGE (GTA V)** | `GTA5.exe`, `GTA5_Enhanced.exe`, `x64a.rpf` | **ASI / DLL Injection** (`dinput8.dll` + ScriptHookV at root) or **OpenIV `mods/`** (`.rpf` overrides) | `WINEDLLOVERRIDES="dinput8=n,b" %command%` |
-| **Unity (Mono & IL2CPP)** | `UnityPlayer.dll/.so`, `*_Data/Managed`, `il2cpp_data` | **BepInEx** (`BepInEx/plugins`) or **MelonLoader** (`Mods/`) | `WINEDLLOVERRIDES="winhttp=n,b"` |
-| **Creation Engine** | `SkyrimSE.exe`, `Fallout4.exe`, `Data/*.esm` | **Data/** (ESP/ESM/BSA/Loose) or **Game Root** (SKSE/F4SE) | — |
-| **REDengine 4** | `Cyberpunk2077.exe`, `archive/pc/content` | **Archive + RED4ext / CET** or **Pure `.archive`** (`archive/pc/mod`) | `WINEDLLOVERRIDES="winmm,version=n,b"` |
-| **Source / Godot / Generic** | `hl2_linux`, `*.pck`, or custom folder | `custom/`, `mods/`, or custom `--mod-subdir` | — |
+| **Unreal Engine 4 / 5** | `<Game>/Content/Paks`, `Engine/Binaries` + `<Game>/Content`, `*.uproject` | **Paks** (creates `Content/Paks/~mods`), **Native Mods/** (`<Game>/Mods`), or **UE4SS** (auto-installs UE4SS `v4.0.0`) | `WINEDLLOVERRIDES="dwmapi=n,b"` (UE4SS) |
+| **Unity (Mono & IL2CPP)** | `UnityPlayer.dll/.so`, `*_Data/Managed`, `il2cpp_data` | **BepInEx** (auto-installs BepInEx `v5.4.23.6` Win64/Linux) or **MelonLoader** (auto-installs MelonLoader `v0.7.5`) | `WINEDLLOVERRIDES="winhttp=n,b"` / `version=n,b` |
+| **RAGE (GTA V)** | `GTA5.exe`, `GTA5_Enhanced.exe`, `x64a.rpf` | **ASI / DLL Injection** (`dinput8.dll` + ScriptHookV detection) + creates `mods/`, `scripts/`, `plugins/` | `WINEDLLOVERRIDES="dinput8=n,b" %command%` |
+| **Creation Engine** | `SkyrimSE.exe`, `Fallout4.exe`, `Starfield.exe`, `Data/*.esm` | **Data/** + auto-creates `Data/SKSE/Plugins`, `F4SE/Plugins`, or `SFSE/Plugins` | — |
+| **REDengine 4** | `Cyberpunk2077.exe`, `archive/pc/content` | **RED4ext** (auto-installs RED4ext `v1.32.3` + `archive/pc/mod`, `r6/scripts`) or **Archive-only** | `WINEDLLOVERRIDES="winmm,version=n,b"` |
+| **Source Engine** | `hl2_linux`, `bin/engine.so`, `tf/`, `garrysmod/`, `left4dead2/` | Auto-creates `tf/custom`, `garrysmod/addons`, `left4dead2/addons`, or `custom/` | — |
+| **Godot / Generic** | `*.pck`, or any custom directory | Auto-creates `mods/` or custom `--mod-subdir` | — |
 
 Missing an engine? Open an **[Engine / Game Request](https://github.com/yoka-cant-sleep/graft/issues/new?template=engine-request.yml)**!
 
@@ -117,7 +114,7 @@ zig build test
 ## Quick Start
 
 ```bash
-# 1. Auto-discover Steam games & Proton prefixes (pass --import to register all)
+# 1. Auto-discover Steam games, detect engines, and register them automatically
 graft game scan
 
 # 2. Or register any game (auto-detects engine & asks which modding method you want)
@@ -171,12 +168,13 @@ graft remote install 12604 --game skyrim-se --provider nexus --domain skyrimspec
 | `d` | Deploy active profile (with confirmation) |
 | `u` | Purge game back to vanilla (with confirmation) |
 | `g` / `p` | Cycle active game / profile |
+| `s` | Scan Steam & auto-import newly installed games |
 | `/` | Live filter mods |
 | `?` / `q` | Toggle help / quit |
 
 ### CLI Commands (all support `--json`)
 - `graft` / `graft tui [--game <slug>]`
-- `graft game scan [--import]` | `detect <dir>` | `add <name> --dir <path> [--strategy <id>]` | `list` | `remove <slug>`
+- `graft game scan [--dry-run]` | `detect <dir>` | `add <name> --dir <path> [--strategy <id>]` | `list` | `remove <slug>`
 - `graft mod install <archive> --game <s> [--enable]` | `list` | `enable` | `disable` | `move <id> --to <pos>` | `remove`
 - `graft remote search|info|install --provider thunderstore|nexus ...`
 - `graft profile list|create|switch|delete [name] --game <s>`

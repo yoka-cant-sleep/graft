@@ -8,6 +8,7 @@ const presets = @import("presets.zig");
 const store_mod = @import("store.zig");
 const steam = @import("steam.zig");
 const engine = @import("engine.zig");
+const setup = @import("setup.zig");
 const providers = @import("providers.zig");
 const archive = @import("archive.zig");
 const planner = @import("planner.zig");
@@ -52,7 +53,7 @@ pub fn run(init: std.process.Init) !void {
     const store = store_mod.Store.init(io, app_paths);
 
     if (args.len == 0) {
-        try tui.run(io, gpa, store, null);
+        try tui.run(io, gpa, init.environ_map, store, null);
         return;
     }
 
@@ -67,7 +68,7 @@ pub fn run(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "tui")) {
         const game_opt = findFlagValue(args[1..], "--game");
-        try tui.run(io, gpa, store, game_opt);
+        try tui.run(io, gpa, init.environ_map, store, game_opt);
         return;
     }
 
@@ -104,11 +105,32 @@ fn handleGame(
     err_out: *Io.Writer,
 ) !void {
     if (args.len == 0) {
-        try err_out.writeAll("usage: graft game <scan|detect|add|list|remove>\n");
+        try err_out.writeAll("usage: graft game <scan|detect|setup|add|list|remove>\n");
         return error.InvalidArguments;
     }
     const sub = args[0];
-    if (std.mem.eql(u8, sub, "detect")) {
+    if (std.mem.eql(u8, sub, "setup")) {
+        const slug = findFlagValue(args[1..], "--game") orelse (if (args.len >= 2 and !std.mem.startsWith(u8, args[1], "-")) args[1] else null) orelse {
+            try err_out.writeAll("usage: graft game setup <slug> [--strategy unreal-pak|bepinex]\n");
+            return error.InvalidArguments;
+        };
+        const override_strat = findFlagValue(args[1..], "--strategy");
+        const parsed_game = try store.loadGame(gpa, slug);
+        defer parsed_game.deinit();
+
+        var outcome = try setup.bootstrapGame(io, gpa, store, parsed_game.value, override_strat);
+        defer outcome.deinit(gpa);
+
+        if (json_mode) {
+            try std.json.Stringify.value(outcome, .{ .whitespace = .indent_2 }, out);
+            try out.writeByte('\n');
+        } else {
+            try out.print("{s}\n  Path: {s}\n", .{ outcome.message, outcome.created_path });
+            if (outcome.launch_hint) |hint| {
+                try out.print("  Steam/Proton Launch Options: {s}\n", .{hint});
+            }
+        }
+    } else if (std.mem.eql(u8, sub, "detect")) {
         if (args.len < 2) {
             try err_out.writeAll("usage: graft game detect <install-dir>\n");
             return error.InvalidArguments;
@@ -282,56 +304,34 @@ fn handleGame(
         try store.removeGame(gpa, args[1]);
         try out.print("Removed game '{s}' from graft store.\n", .{args[1]});
     } else if (std.mem.eql(u8, sub, "scan")) {
-        const auto_import = hasFlag(args[1..], "--import");
-        const found = try steam.scanSystemSteam(io, gpa, environ);
+        const dry_run = hasFlag(args[1..], "--dry-run");
+        const imported = try steam.scanAndImportSteam(io, gpa, environ, store, dry_run);
         defer {
-            for (found) |*g| g.deinit(gpa);
-            gpa.free(found);
-        }
-
-        if (auto_import) {
-            for (found) |dg| {
-                const preset = presets.findBySteamAppId(dg.app_id);
-                var det = try engine.detectGameEngine(io, gpa, dg.install_dir);
-                defer det.deinit(gpa);
-                const strat = det.strategies[0];
-
-                const slug = if (preset) |p| try gpa.dupe(u8, p.slug) else try paths.slugify(gpa, dg.name);
-                defer gpa.free(slug);
-
-                try store.saveGame(gpa, .{
-                    .slug = slug,
-                    .name = dg.name,
-                    .install_dir = dg.install_dir,
-                    .mod_subdir = if (preset) |p| p.mod_subdir else strat.mod_subdir,
-                    .engine = det.engine.id(),
-                    .mod_strategy = strat.id,
-                    .launch_hint = strat.launch_hint,
-                    .steam_app_id = dg.app_id,
-                    .proton_prefix = dg.proton_prefix,
-                    .deploy_method = if (preset) |p| p.deploy_method else strat.deploy_method,
-                    .active_profile = "default",
-                });
-            }
+            for (imported) |*g| g.deinit(gpa);
+            gpa.free(imported);
         }
 
         if (json_mode) {
-            try std.json.Stringify.value(found, .{ .whitespace = .indent_2 }, out);
+            try std.json.Stringify.value(imported, .{ .whitespace = .indent_2 }, out);
             try out.writeByte('\n');
-        } else if (found.len == 0) {
+        } else if (imported.len == 0) {
             try out.writeAll("No Steam games detected in standard Linux Steam library paths.\n");
         } else {
-            for (found) |dg| {
-                var det = try engine.detectGameEngine(io, gpa, dg.install_dir);
-                defer det.deinit(gpa);
-                try out.print("[{d}] {s}  engine={s}  dir={s}\n", .{
-                    dg.app_id, dg.name, det.engine.label(), dg.install_dir,
+            var added: usize = 0;
+            for (imported) |g| {
+                if (g.newly_added) added += 1;
+                const tag = if (dry_run)
+                    (if (g.newly_added) "[NEW]" else "[EXISTS]")
+                else
+                    (if (g.newly_added) "[ADDED]" else "[EXISTS]");
+                try out.print("{s:<8} [{d}] {s} (slug={s})  engine={s}  dir={s}\n", .{
+                    tag, g.app_id, g.name, g.slug, g.engine_label, g.install_dir,
                 });
             }
-            if (auto_import) {
-                try out.print("Imported {d} game(s).\n", .{found.len});
+            if (dry_run) {
+                try out.print("Dry-run: {d} new game(s) would be added ({d} total scanned).\n", .{ added, imported.len });
             } else {
-                try out.writeAll("Tip: pass --import to register detected games automatically.\n");
+                try out.print("Auto-added {d} new game(s) ({d} total scanned). Run 'graft' to open the TUI!\n", .{ added, imported.len });
             }
         }
     } else {
@@ -1082,8 +1082,9 @@ fn printHelp(out: *Io.Writer) !void {
         \\USAGE:
         \\  graft                                   Launch interactive TUI
         \\  graft tui [--game <slug>]               Launch TUI for a specific game
-        \\  graft game scan [--import]              Discover Steam games & Proton prefixes
+        \\  graft game scan [--dry-run]             Scan Steam & auto-add detected games
         \\  graft game detect <install-dir>         Scan engine & recommended mod strategies
+        \\  graft game setup <slug> [--strategy <s>] Bootstrap loader/dirs for any engine (BepInEx, MelonLoader, UE4SS, Paks, RED4ext, GTA V, SKSE/F4SE, Source, Godot)
         \\  graft game add <name> --dir <path>      Register game (auto-detects engine & prompts)
         \\             [--slug <s>] [--strategy <id>] [--mod-subdir <rel>] [--method symlink|hardlink|copy]
         \\  graft game list | remove <slug>         Manage registered games
