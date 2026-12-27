@@ -191,3 +191,12 @@ Check out **[`rig`](https://github.com/yoka-cant-sleep/rig)** — a zero-bloat, 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Contact & Support
+
+If you run into an issue or want to reach out directly (I don't check email), message me on Discord:
+
+![Discord](https://img.shields.io/badge/Discord-Yoka__cant__sleep-5865F2?style=for-the-badge&logo=discord&logoColor=white) (`Yoka_cant_sleep`)
+
