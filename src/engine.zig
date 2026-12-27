@@ -131,37 +131,61 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 3. Unreal Engine 4 / 5: look for <Project>/Content/Paks or Engine/Binaries
+    // 3. Unreal Engine 4 / 5: cooked Content/Paks OR loose Engine/Binaries + <Project>/Content (+ optional Mods/)
     if (try findUnrealProjectDir(io, allocator, install_dir)) |ue| {
         defer allocator.free(ue.project_name);
-        const paks_subdir = try std.fmt.allocPrint(allocator, "{s}/Content/Paks/~mods", .{ue.project_name});
-        errdefer allocator.free(paks_subdir);
-        const ue4ss_subdir = try std.fmt.allocPrint(allocator, "{s}/Binaries/Win64/Mods", .{ue.project_name});
-        errdefer allocator.free(ue4ss_subdir);
+
+        var strats: std.ArrayList(ModStrategy) = .empty;
+        errdefer {
+            for (strats.items) |*s| s.deinit(allocator);
+            strats.deinit(allocator);
+        }
+
+        if (ue.has_mods_dir) {
+            try strats.append(allocator, .{
+                .id = "unreal-mods",
+                .label = "Native Unreal Mods/ Folder (Mod Kit / UGC plugins)",
+                .description = "Deploys mod packages directly into the game's native Unreal Mods/ folder.",
+                .mod_subdir = try std.fmt.allocPrint(allocator, "{s}/Mods", .{ue.project_name}),
+                .deploy_method = .symlink,
+            });
+        }
+
+        try strats.append(allocator, .{
+            .id = "unreal-pak",
+            .label = "Pak Modding (~mods folder, .pak/.ucas/.utoc only)",
+            .description = "Clean Unreal pak mounting inside Content/Paks/~mods (no DLL injection needed).",
+            .mod_subdir = try std.fmt.allocPrint(allocator, "{s}/Content/Paks/~mods", .{ue.project_name}),
+            .deploy_method = .symlink,
+        });
+
+        try strats.append(allocator, .{
+            .id = "ue4ss",
+            .label = "UE4SS Lua / Blueprint Mod Loader",
+            .description = "Deploys UE4SS script mods to Binaries/Win64/Mods (requires UE4SS installed).",
+            .mod_subdir = try std.fmt.allocPrint(allocator, "{s}/Binaries/Win64/Mods", .{ue.project_name}),
+            .deploy_method = .symlink,
+            .launch_hint = "WINEDLLOVERRIDES=\"dwmapi=n,b\" %command%",
+        });
+
+        const evidence = if (ue.has_paks_dir)
+            try std.fmt.allocPrint(allocator, "Detected {s}/Content/Paks ({s})", .{
+                ue.project_name,
+                if (ue.is_ue5) "IoStore .ucas/.utoc -> UE5" else "standard .pak -> UE4",
+            })
+        else if (ue.has_mods_dir)
+            try std.fmt.allocPrint(allocator, "Detected Unreal Engine layout ({s}/Content + {s}/Mods)", .{
+                ue.project_name, ue.project_name,
+            })
+        else
+            try std.fmt.allocPrint(allocator, "Detected Unreal Engine layout (Engine/ + {s}/Content)", .{
+                ue.project_name,
+            });
 
         return .{
             .engine = if (ue.is_ue5) .unreal5 else .unreal4,
-            .evidence = try std.fmt.allocPrint(allocator, "Detected {s}/Content/Paks ({s})", .{
-                ue.project_name,
-                if (ue.is_ue5) "IoStore .ucas/.utoc -> UE5" else "standard .pak -> UE4",
-            }),
-            .strategies = try allocator.dupe(ModStrategy, &.{
-                .{
-                    .id = "unreal-pak",
-                    .label = "Pak Modding (~mods folder, .pak/.ucas/.utoc only)",
-                    .description = "Clean Unreal pak mounting inside Content/Paks/~mods (no DLL injection needed).",
-                    .mod_subdir = paks_subdir,
-                    .deploy_method = .symlink,
-                },
-                .{
-                    .id = "ue4ss",
-                    .label = "UE4SS Lua / Blueprint Mod Loader",
-                    .description = "Deploys UE4SS script mods to Binaries/Win64/Mods (requires UE4SS installed).",
-                    .mod_subdir = ue4ss_subdir,
-                    .deploy_method = .symlink,
-                    .launch_hint = "WINEDLLOVERRIDES=\"dwmapi=n,b\" %command%",
-                },
-            }),
+            .evidence = evidence,
+            .strategies = try strats.toOwnedSlice(allocator),
         };
     }
 
@@ -285,29 +309,65 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
 const UnrealHit = struct {
     project_name: []u8,
     is_ue5: bool,
+    has_paks_dir: bool,
+    has_mods_dir: bool,
 };
 
 fn findUnrealProjectDir(io: Io, allocator: Allocator, install_dir: []const u8) !?UnrealHit {
+    const has_engine_dir = hasAnyFile(io, allocator, install_dir, &.{
+        "Engine/Binaries",
+        "Engine/Content",
+        "Engine/Config",
+    });
+
     var dir = store_mod.openDirPath(io, install_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
+
+    var loose_candidate: ?UnrealHit = null;
+    errdefer if (loose_candidate) |c| allocator.free(c.project_name);
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         if (std.mem.eql(u8, entry.name, "Engine")) continue;
 
-        const paks_path = try std.fs.path.join(allocator, &.{ install_dir, entry.name, "Content", "Paks" });
+        const proj_dir = try std.fs.path.join(allocator, &.{ install_dir, entry.name });
+        defer allocator.free(proj_dir);
+
+        const paks_path = try std.fs.path.join(allocator, &.{ proj_dir, "Content", "Paks" });
         defer allocator.free(paks_path);
 
+        const mods_path = try std.fs.path.join(allocator, &.{ proj_dir, "Mods" });
+        defer allocator.free(mods_path);
+        const has_mods = store_mod.pathExists(io, mods_path);
+
         if (store_mod.pathExists(io, paks_path)) {
+            if (loose_candidate) |c| allocator.free(c.project_name);
             const has_iostore = hasExtensionInDir(io, paks_path, ".utoc") or hasExtensionInDir(io, paks_path, ".ucas");
             return .{
                 .project_name = try allocator.dupe(u8, entry.name),
                 .is_ue5 = has_iostore,
+                .has_paks_dir = true,
+                .has_mods_dir = has_mods,
+            };
+        }
+
+        // Loose / unpacked Unreal Engine install (e.g. Engine/ + <Project>/Content + *.uproject or Mods/)
+        const content_path = try std.fs.path.join(allocator, &.{ proj_dir, "Content" });
+        defer allocator.free(content_path);
+        const has_uproject = hasExtensionInDir(io, proj_dir, ".uproject");
+
+        if (loose_candidate == null and store_mod.pathExists(io, content_path) and (has_engine_dir or has_uproject)) {
+            const is_ue5 = hasAnyFile(io, allocator, install_dir, &.{"Engine/GlobalShaderCache-PCD3D_SM6.bin"});
+            loose_candidate = .{
+                .project_name = try allocator.dupe(u8, entry.name),
+                .is_ue5 = is_ue5,
+                .has_paks_dir = false,
+                .has_mods_dir = has_mods,
             };
         }
     }
-    return null;
+    return loose_candidate;
 }
 
 fn detectUnity(io: Io, allocator: Allocator, install_dir: []const u8) !?EngineKind {
@@ -390,6 +450,18 @@ test "detectGameEngine identifies Unreal 4, Unreal 5, GTA V DLL injection, and U
     var d_ue5 = try detectGameEngine(io, gpa, ue5_dir);
     defer d_ue5.deinit(gpa);
     try std.testing.expectEqual(EngineKind.unreal5, d_ue5.engine);
+
+    // 2b. Loose/unpacked Unreal Engine 4 install with native Mods/ folder (e.g. Hello Neighbor)
+    try tmp.dir.createDirPath(io, "ue4loose/Engine/Binaries");
+    try tmp.dir.createDirPath(io, "ue4loose/Neighbor/Content");
+    try tmp.dir.createDirPath(io, "ue4loose/Neighbor/Mods");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ue4loose/Neighbor/Neighbor.uproject", .data = "{}" });
+    const ue4_loose_dir = try std.fs.path.join(gpa, &.{ base, "ue4loose" });
+    defer gpa.free(ue4_loose_dir);
+    var d_ue4_loose = try detectGameEngine(io, gpa, ue4_loose_dir);
+    defer d_ue4_loose.deinit(gpa);
+    try std.testing.expectEqual(EngineKind.unreal4, d_ue4_loose.engine);
+    try std.testing.expectEqualStrings("Neighbor/Mods", d_ue4_loose.strategies[0].mod_subdir);
 
     // 3. GTA V (DLL / ASI injection required!)
     try tmp.dir.createDirPath(io, "gtav");
