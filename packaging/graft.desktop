@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=graft
+Comment=Zero-bloat Linux-native Mod Manager (TUI & CLI)
+Exec=graft
+Icon=graft
+Terminal=true
+Categories=Game;Utility;ConsoleOnly;

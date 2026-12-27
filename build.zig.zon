@@ -1,0 +1,11 @@
+.{
+    .name = .graft,
+    .version = "0.2.0",
+    .fingerprint = 0x1dcec443335bb86,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

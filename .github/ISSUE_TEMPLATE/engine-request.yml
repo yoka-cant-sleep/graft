@@ -1,0 +1,19 @@
+name: Engine / Game Support Request
+description: Request auto-detection or a new modding strategy for a game or engine in graft
+title: "[Engine Request]: "
+labels: ["engine-request"]
+body:
+  - type: input
+    id: game_name
+    attributes:
+      label: Game & Engine Name
+      placeholder: e.g. Elden Ring (FromSoftware), Baldur's Gate 3 (Divinity Engine)
+    validations:
+      required: true
+  - type: textarea
+    id: layout
+    attributes:
+      label: Game Directory Layout & Mod Folder
+      description: What files identify the engine, where do mods go, and are any Proton WINEDLLOVERRIDES required?
+    validations:
+      required: true
