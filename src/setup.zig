@@ -164,7 +164,55 @@ pub fn inspectSetupStatus(io: Io, allocator: Allocator, game: model.Game) SetupS
         return .{ .ready = false, .summary = "Godot mods/ folder missing", .action_label = "Create Mods Dir" };
     }
 
-    // 8. Generic / Unknown
+    // 8. RE Engine (Capcom)
+    if (std.mem.eql(u8, game.engine, "re-engine")) {
+        const rf = std.fs.path.join(allocator, &.{ game.install_dir, "reframework", "autorun" }) catch null;
+        defer if (rf) |p| allocator.free(p);
+        if (rf != null and store_mod.pathExists(io, rf.?)) {
+            return .{ .ready = true, .summary = "RE Engine reframework/ & natives/ ready", .action_label = "Verify RE Dirs" };
+        }
+        return .{ .ready = false, .summary = "RE Engine mod dirs missing", .action_label = "Setup RE Engine" };
+    }
+
+    // 9. FromSoftware Engine (Elden Ring / DS3 / Sekiro / AC6)
+    if (std.mem.eql(u8, game.engine, "fromsoft")) {
+        const target = game.targetRoot(allocator) catch null;
+        defer if (target) |p| allocator.free(p);
+        if (target != null and store_mod.pathExists(io, target.?)) {
+            return .{ .ready = true, .summary = "FromSoft ModEngine2/mods dir ready", .action_label = "Verify FromSoft Dirs" };
+        }
+        return .{ .ready = false, .summary = "FromSoft mod folder missing", .action_label = "Setup FromSoft Dirs" };
+    }
+
+    // 10. Divinity Engine (BG3 / DOS2)
+    if (std.mem.eql(u8, game.engine, "divinity4")) {
+        const nm = std.fs.path.join(allocator, &.{ game.install_dir, "bin", "NativeMods" }) catch null;
+        defer if (nm) |p| allocator.free(p);
+        if (nm != null and store_mod.pathExists(io, nm.?)) {
+            return .{ .ready = true, .summary = "Larian Mods/ & NativeMods ready", .action_label = "Verify Larian Dirs" };
+        }
+        return .{ .ready = false, .summary = "Larian mod dirs missing", .action_label = "Setup BG3/DOS2 Dirs" };
+    }
+
+    // 11. Frostbite / CryEngine / Source 2 / MonoGame / Minecraft / RPG Maker / GameMaker / id Tech
+    if (std.mem.eql(u8, game.engine, "frostbite") or
+        std.mem.eql(u8, game.engine, "cryengine") or
+        std.mem.eql(u8, game.engine, "source2") or
+        std.mem.eql(u8, game.engine, "monogame") or
+        std.mem.eql(u8, game.engine, "minecraft") or
+        std.mem.eql(u8, game.engine, "rpgmaker") or
+        std.mem.eql(u8, game.engine, "gamemaker") or
+        std.mem.eql(u8, game.engine, "idtech"))
+    {
+        const target = game.targetRoot(allocator) catch null;
+        defer if (target) |t| allocator.free(t);
+        if (target != null and store_mod.pathExists(io, target.?)) {
+            return .{ .ready = true, .summary = "Engine mod folders ready", .action_label = "Verify Engine Dirs" };
+        }
+        return .{ .ready = false, .summary = "Engine mod folders missing", .action_label = "Setup Engine Dirs" };
+    }
+
+    // Fallback: Generic / Unknown
     const target = game.targetRoot(allocator) catch null;
     defer if (target) |t| allocator.free(t);
     if (target != null and store_mod.pathExists(io, target.?)) {
@@ -228,13 +276,73 @@ pub fn bootstrapGame(
         return setupGodot(io, allocator, store, game);
     }
 
-    // 8. Generic / Unknown
+    // 8. RE Engine (Capcom)
+    if (std.mem.eql(u8, game.engine, "re-engine")) {
+        for ([_][]const u8{ "reframework/autorun", "reframework/plugins", "natives" }) |sub| {
+            const p = try std.fs.path.join(allocator, &.{ game.install_dir, sub });
+            defer allocator.free(p);
+            try paths.ensureDirPath(io, p);
+        }
+        const rf = try std.fs.path.join(allocator, &.{ game.install_dir, "reframework", "autorun" });
+        return .{
+            .message = try allocator.dupe(u8, "Created RE Engine reframework/autorun, reframework/plugins, and natives/!"),
+            .created_path = rf,
+            .launch_hint = "WINEDLLOVERRIDES=\"dinput8=n,b\" %command%",
+        };
+    }
+
+    // 9. Divinity Engine (BG3 / DOS2)
+    if (std.mem.eql(u8, game.engine, "divinity4")) {
+        for ([_][]const u8{ "Mods", "bin/NativeMods", "Data/Public", "Data/Generated" }) |sub| {
+            const p = try std.fs.path.join(allocator, &.{ game.install_dir, sub });
+            defer allocator.free(p);
+            try paths.ensureDirPath(io, p);
+        }
+        const mods = try std.fs.path.join(allocator, &.{ game.install_dir, "Mods" });
+        return .{
+            .message = try allocator.dupe(u8, "Created Larian Mods/, bin/NativeMods/, Data/Public/, and Data/Generated/!"),
+            .created_path = mods,
+            .launch_hint = "WINEDLLOVERRIDES=\"DWrite=n,b\" %command%",
+        };
+    }
+
+    // 10. Frostbite Engine (EA)
+    if (std.mem.eql(u8, game.engine, "frostbite")) {
+        for ([_][]const u8{ "Mods", "ModData" }) |sub| {
+            const p = try std.fs.path.join(allocator, &.{ game.install_dir, sub });
+            defer allocator.free(p);
+            try paths.ensureDirPath(io, p);
+        }
+        const mods = try std.fs.path.join(allocator, &.{ game.install_dir, "Mods" });
+        return .{
+            .message = try allocator.dupe(u8, "Created Frostbite Mods/ and ModData/ directories!"),
+            .created_path = mods,
+            .launch_hint = game.launch_hint,
+        };
+    }
+
+    // 11. Minecraft Java
+    if (std.mem.eql(u8, game.engine, "minecraft")) {
+        for ([_][]const u8{ "mods", "resourcepacks", "shaderpacks" }) |sub| {
+            const p = try std.fs.path.join(allocator, &.{ game.install_dir, sub });
+            defer allocator.free(p);
+            try paths.ensureDirPath(io, p);
+        }
+        const mods = try std.fs.path.join(allocator, &.{ game.install_dir, "mods" });
+        return .{
+            .message = try allocator.dupe(u8, "Created Minecraft mods/, resourcepacks/, and shaderpacks/!"),
+            .created_path = mods,
+            .launch_hint = game.launch_hint,
+        };
+    }
+
+    // 12. FromSoftware, CryEngine, Source 2, MonoGame, RPG Maker, GameMaker, id Tech, Generic
     const target = try game.targetRoot(allocator);
     errdefer allocator.free(target);
     try paths.ensureDirPath(io, target);
 
     return .{
-        .message = try std.fmt.allocPrint(allocator, "Created/verified mod directory for '{s}'.", .{game.name}),
+        .message = try std.fmt.allocPrint(allocator, "Created/verified mod directory for '{s}' ({s}).", .{ game.name, game.engine }),
         .created_path = target,
         .launch_hint = game.launch_hint,
     };

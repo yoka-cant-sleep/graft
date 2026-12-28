@@ -682,12 +682,89 @@ fn engineIconArt(eng: []const u8) EngineArt {
         .line3 = "  ▙▄▄▄▟  ",
         .badge = "REDengine 4",
     };
+    if (std.mem.eql(u8, eng, "re-engine")) return .{
+        .color = "\x1b[1;91m",
+        .line1 = "  ╔═══╗  ",
+        .line2 = "  ║RE ║  ",
+        .line3 = "  ╚═══╝  ",
+        .badge = "RE Engine",
+    };
+    if (std.mem.eql(u8, eng, "fromsoft")) return .{
+        .color = "\x1b[1;33m",
+        .line1 = "   ╭◯╮   ",
+        .line2 = "  ─┼╬┼─  ",
+        .line3 = "   ╰┴╯   ",
+        .badge = "FromSoftware",
+    };
+    if (std.mem.eql(u8, eng, "divinity4")) return .{
+        .color = "\x1b[1;95m",
+        .line1 = "   ╱◆╲   ",
+        .line2 = "  │BG3│  ",
+        .line3 = "   ╲◆╱   ",
+        .badge = "Divinity Engine",
+    };
+    if (std.mem.eql(u8, eng, "frostbite")) return .{
+        .color = "\x1b[1;94m",
+        .line1 = "  ✳───✳  ",
+        .line2 = "  │ FB│  ",
+        .line3 = "  ✳───✳  ",
+        .badge = "Frostbite",
+    };
+    if (std.mem.eql(u8, eng, "cryengine")) return .{
+        .color = "\x1b[1;36m",
+        .line1 = "  ╱▀▀▀╲  ",
+        .line2 = "  │CRY│  ",
+        .line3 = "  ╲▄▄▄╱  ",
+        .badge = "CryEngine",
+    };
+    if (std.mem.eql(u8, eng, "source2")) return .{
+        .color = "\x1b[1;93m",
+        .line1 = "  ╭───╮  ",
+        .line2 = "  │λ 2│  ",
+        .line3 = "  ╰───╯  ",
+        .badge = "Source 2",
+    };
     if (std.mem.eql(u8, eng, "source")) return .{
         .color = "\x1b[1;93m",
         .line1 = "  ╭───╮  ",
         .line2 = "  │ λ │  ",
         .line3 = "  ╰───╯  ",
         .badge = "Source Engine",
+    };
+    if (std.mem.eql(u8, eng, "monogame")) return .{
+        .color = "\x1b[1;92m",
+        .line1 = "  ┌───┐  ",
+        .line2 = "  │M G│  ",
+        .line3 = "  └───┘  ",
+        .badge = "MonoGame / XNA",
+    };
+    if (std.mem.eql(u8, eng, "minecraft")) return .{
+        .color = "\x1b[1;32m",
+        .line1 = "  ▛▀▀▀▜  ",
+        .line2 = "  ▌M C▐  ",
+        .line3 = "  ▙▄▄▄▟  ",
+        .badge = "Minecraft",
+    };
+    if (std.mem.eql(u8, eng, "rpgmaker")) return .{
+        .color = "\x1b[1;35m",
+        .line1 = "  ╔═══╗  ",
+        .line2 = "  ║RPG║  ",
+        .line3 = "  ╚═══╝  ",
+        .badge = "RPG Maker",
+    };
+    if (std.mem.eql(u8, eng, "gamemaker")) return .{
+        .color = "\x1b[1;92m",
+        .line1 = "  ╱▲▲▲╲  ",
+        .line2 = "  │G M│  ",
+        .line3 = "  ╲▼▼▼╱  ",
+        .badge = "GameMaker",
+    };
+    if (std.mem.eql(u8, eng, "idtech")) return .{
+        .color = "\x1b[1;31m",
+        .line1 = "  ▛▀▀▀▜  ",
+        .line2 = "  ▌idT▐  ",
+        .line3 = "  ▙▄▄▄▟  ",
+        .badge = "id Tech",
     };
     if (std.mem.eql(u8, eng, "godot")) return .{
         .color = "\x1b[1;34m",

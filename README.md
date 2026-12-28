@@ -73,8 +73,12 @@ Run `graft game detect <dir>`, `graft game setup <slug>`, or click the **`[B: Se
 | **RAGE (GTA V)** | `GTA5.exe`, `GTA5_Enhanced.exe`, `x64a.rpf` | **ASI / DLL Injection** (`dinput8.dll` + ScriptHookV detection) + creates `mods/`, `scripts/`, `plugins/` | `WINEDLLOVERRIDES="dinput8=n,b" %command%` |
 | **Creation Engine** | `SkyrimSE.exe`, `Fallout4.exe`, `Starfield.exe`, `Data/*.esm` | **Data/** + auto-creates `Data/SKSE/Plugins`, `F4SE/Plugins`, or `SFSE/Plugins` | — |
 | **REDengine 4** | `Cyberpunk2077.exe`, `archive/pc/content` | **RED4ext** (auto-installs RED4ext `v1.32.3` + `archive/pc/mod`, `r6/scripts`) or **Archive-only** | `WINEDLLOVERRIDES="winmm,version=n,b"` |
-| **Source Engine** | `hl2_linux`, `bin/engine.so`, `tf/`, `garrysmod/`, `left4dead2/` | Auto-creates `tf/custom`, `garrysmod/addons`, `left4dead2/addons`, or `custom/` | — |
-| **Godot / Generic** | `*.pck`, or any custom directory | Auto-creates `mods/` or custom `--mod-subdir` | — |
+| **RE Engine (Capcom)** | `re_chunk_000.pak` (RE2/3/4, MH Rise/Wilds, DMC5, DD2) | Auto-creates `reframework/autorun`, `reframework/plugins`, and `natives/` | `WINEDLLOVERRIDES="dinput8=n,b"` |
+| **FromSoftware Engine** | `eldenring.exe`, `sekiro.exe`, `DarkSoulsIII.exe`, `armoredcore6.exe`, `Data0.bdt` | **ModEngine2** (`ModEngine2/mod/` offline-safe) or **DLL Mod Loader** (`mods/`) | `WINEDLLOVERRIDES="dinput8=n,b"` |
+| **Divinity Engine (Larian)** | `bin/bg3.exe`, `Data/Gustav.pak`, `EoCApp.exe` (BG3 / DOS2) | Auto-creates `Mods/`, `bin/NativeMods/`, `Data/Public/`, `Data/Generated/` | `WINEDLLOVERRIDES="DWrite=n,b"` |
+| **Frostbite / CryEngine** | `Data/Win32` / `Patch/Win32`, `Engine/Engine.pak` (Battlefront, KCD) | Auto-creates `Mods/` and `ModData/` | — |
+| **Source 1 & Source 2** | `hl2_linux`, `tf/`, `garrysmod/`, `game/*/gameinfo.gi` (HL: Alyx, CS2, Dota 2) | Auto-creates `tf/custom`, `garrysmod/addons`, or `game/<mod>/addons/` | — |
+| **MonoGame / Minecraft / RPG Maker / GameMaker / id Tech / Godot** | `Stardew Valley.dll`, `launcher_profiles.json`, `rmmz_core.js`, `data.win`, `DOOMEternalx64vk.exe`, `*.pck` | Auto-creates `Mods/`, `mods/` + `resourcepacks/` + `shaderpacks/`, `js/plugins/` | — |
 
 Missing an engine? Open an **[Engine / Game Request](https://github.com/yoka-cant-sleep/graft/issues/new?template=engine-request.yml)**!
 

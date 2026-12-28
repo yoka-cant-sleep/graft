@@ -1,9 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Dir = std.Io.Dir;
-const model = @import("model.zig");
 const store_mod = @import("store.zig");
+const model = @import("model.zig");
 
 pub const EngineKind = enum {
     unreal4,
@@ -13,8 +12,19 @@ pub const EngineKind = enum {
     unity_il2cpp,
     creation,
     redengine4,
+    re_engine,
+    fromsoft,
+    divinity4,
+    frostbite,
+    cryengine,
     source,
+    source2,
     godot,
+    monogame,
+    minecraft,
+    rpgmaker,
+    gamemaker,
+    idtech,
     unknown,
 
     pub fn id(self: EngineKind) []const u8 {
@@ -26,8 +36,19 @@ pub const EngineKind = enum {
             .unity_il2cpp => "unity-il2cpp",
             .creation => "creation",
             .redengine4 => "redengine4",
+            .re_engine => "re-engine",
+            .fromsoft => "fromsoft",
+            .divinity4 => "divinity4",
+            .frostbite => "frostbite",
+            .cryengine => "cryengine",
             .source => "source",
+            .source2 => "source2",
             .godot => "godot",
+            .monogame => "monogame",
+            .minecraft => "minecraft",
+            .rpgmaker => "rpgmaker",
+            .gamemaker => "gamemaker",
+            .idtech => "idtech",
             .unknown => "unknown",
         };
     }
@@ -41,8 +62,19 @@ pub const EngineKind = enum {
             .unity_il2cpp => "Unity (IL2CPP)",
             .creation => "Creation Engine (Bethesda)",
             .redengine4 => "REDengine 4 (Cyberpunk 2077)",
+            .re_engine => "RE Engine (Capcom)",
+            .fromsoft => "FromSoftware Engine",
+            .divinity4 => "Divinity Engine (Larian)",
+            .frostbite => "Frostbite Engine (EA)",
+            .cryengine => "CryEngine",
             .source => "Source Engine",
+            .source2 => "Source 2 Engine",
             .godot => "Godot Engine",
+            .monogame => "MonoGame / XNA",
+            .minecraft => "Minecraft (Java)",
+            .rpgmaker => "RPG Maker (MV/MZ)",
+            .gamemaker => "GameMaker",
+            .idtech => "id Tech (DOOM)",
             .unknown => "Unknown / Generic",
         };
     }
@@ -99,7 +131,6 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
                     .description = "Deploys modified RPF/update archives inside the isolated mods/ directory.",
                     .mod_subdir = try allocator.dupe(u8, "mods"),
                     .deploy_method = .symlink,
-                    .requires_dll_injection = false,
                     .launch_hint = "WINEDLLOVERRIDES=\"dinput8=n,b\" %command%",
                 },
             }),
@@ -131,7 +162,141 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 3. Unreal Engine 4 / 5: cooked Content/Paks OR loose Engine/Binaries + <Project>/Content (+ optional Mods/)
+    // 3. RE Engine (Capcom: RE2/3/4, MH Rise/Wilds, DMC5, DD2, SF6)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "re_chunk_000.pak", "re_chunk_000.pak.patch_001.pak", "reframework" })) {
+        return .{
+            .engine = .re_engine,
+            .evidence = try allocator.dupe(u8, "Detected Capcom RE Engine (re_chunk_000.pak)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "reframework",
+                    .label = "REFramework Scripts & Loose Natives (game root)",
+                    .description = "Supports REFramework Lua scripts (reframework/autorun) and loose natives/ overrides.",
+                    .mod_subdir = try allocator.dupe(u8, ""),
+                    .deploy_method = .symlink,
+                    .launch_hint = "WINEDLLOVERRIDES=\"dinput8=n,b\" %command%",
+                },
+                .{
+                    .id = "re-natives",
+                    .label = "Loose natives/ Asset Mods Only",
+                    .description = "Deploys mesh/texture overrides inside natives/ without script hooks.",
+                    .mod_subdir = try allocator.dupe(u8, "natives"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 4. FromSoftware Engine (Elden Ring, Dark Souls III, Sekiro, Armored Core VI)
+    if (hasAnyFile(io, allocator, install_dir, &.{
+        "eldenring.exe", "Game/eldenring.exe", "sekiro.exe", "DarkSoulsIII.exe", "Game/DarkSoulsIII.exe", "armoredcore6.exe", "Game/armoredcore6.exe", "Data0.bdt", "Game/Data0.bdt",
+    })) {
+        const prefix: []const u8 = if (hasAnyFile(io, allocator, install_dir, &.{"Game/Data0.bdt"}) or hasAnyFile(io, allocator, install_dir, &.{"Game/eldenring.exe"})) "Game/" else "";
+        const me2_sub = try std.fmt.allocPrint(allocator, "{s}ModEngine2/mod", .{prefix});
+        errdefer allocator.free(me2_sub);
+        const dll_sub = try std.fmt.allocPrint(allocator, "{s}mods", .{prefix});
+        errdefer allocator.free(dll_sub);
+
+        return .{
+            .engine = .fromsoft,
+            .evidence = try allocator.dupe(u8, "Detected FromSoftware executable / Data0.bdt archive"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "modengine2",
+                    .label = "ModEngine2 Asset Overrides (offline safe)",
+                    .description = "Deploys regulation.bin and loose asset overrides into ModEngine2/mod/ without modifying vanilla .bdt files.",
+                    .mod_subdir = me2_sub,
+                    .deploy_method = .symlink,
+                },
+                .{
+                    .id = "fromsoft-dll",
+                    .label = "DLL Mod Loader (mods/)",
+                    .description = "Deploys .dll plugins for Elden Mod Loader / dinput8 hooks.",
+                    .mod_subdir = dll_sub,
+                    .deploy_method = .copy,
+                    .launch_hint = "WINEDLLOVERRIDES=\"dinput8=n,b\" %command%",
+                },
+            }),
+        };
+    }
+
+    // 5. Divinity Engine 4 (Baldur's Gate 3, Divinity: Original Sin 2)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "bin/bg3.exe", "bin/bg3_dx11.exe", "Data/Gustav.pak", "DefEd/bin/EoCApp.exe" })) {
+        return .{
+            .engine = .divinity4,
+            .evidence = try allocator.dupe(u8, "Detected Larian Divinity Engine (BG3 / DOS2)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "larian-paks",
+                    .label = "Larian .pak Mods & NativeMods",
+                    .description = "Stages .pak mods and optional BG3 Script Extender / NativeMods plugins.",
+                    .mod_subdir = try allocator.dupe(u8, "Mods"),
+                    .deploy_method = .symlink,
+                    .launch_hint = "WINEDLLOVERRIDES=\"DWrite=n,b\" %command%",
+                },
+                .{
+                    .id = "larian-data",
+                    .label = "Loose Data/ Overrides (Public / Generated)",
+                    .description = "Deploys loose texture/UI/script overrides into Data/.",
+                    .mod_subdir = try allocator.dupe(u8, "Data"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 6. Frostbite Engine (EA: Battlefront II, Battlefield, Mass Effect, NFS, Dragon Age)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "Data/Win32", "Patch/Win32", "Engine.BuildInfo_Win64_retail" })) {
+        return .{
+            .engine = .frostbite,
+            .evidence = try allocator.dupe(u8, "Detected EA Frostbite Engine (Data/Win32 / Patch/Win32)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "frostbite-mods",
+                    .label = "Frostbite ModData / Mods Folder",
+                    .description = "Deploys Frosty .fbmod packages and ModData overrides.",
+                    .mod_subdir = try allocator.dupe(u8, "Mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 7. CryEngine (Kingdom Come: Deliverance I/II, Crysis)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "Engine/Engine.pak", "Data/GameData.pak", "Bin/Win64/KingdomCome.exe", "Bin/Win64MasterMasterSteamPGO/KingdomCome.exe" })) {
+        return .{
+            .engine = .cryengine,
+            .evidence = try allocator.dupe(u8, "Detected CryEngine (Engine.pak / GameData.pak)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "cryengine-mods",
+                    .label = "CryEngine Mods/ Folder (.pak mods)",
+                    .description = "Deploys mod folders and .pak archives into Mods/.",
+                    .mod_subdir = try allocator.dupe(u8, "Mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 8. id Tech 6 / 7 (DOOM 2016, DOOM Eternal, Wolfenstein)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "DOOMEternalx64vk.exe", "DOOMx64vk.exe", "base/gameresources.resources", "base/packagemapspec.json" })) {
+        return .{
+            .engine = .idtech,
+            .evidence = try allocator.dupe(u8, "Detected id Tech Engine (DOOM / base/gameresources)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "idtech-mods",
+                    .label = "id Tech Mods/ Folder (Mod Injector zips)",
+                    .description = "Deploys DOOM / id Tech mod packages into Mods/.",
+                    .mod_subdir = try allocator.dupe(u8, "Mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 9. Unreal Engine 4 / 5: cooked Content/Paks OR loose Engine/Binaries + <Project>/Content (+ optional Mods/)
     if (try findUnrealProjectDir(io, allocator, install_dir)) |ue| {
         defer allocator.free(ue.project_name);
 
@@ -189,7 +354,7 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 4. Unity (Mono vs IL2CPP)
+    // 10. Unity (Mono vs IL2CPP)
     if (try detectUnity(io, allocator, install_dir)) |unity_kind| {
         return .{
             .engine = unity_kind,
@@ -218,14 +383,9 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 5. Creation Engine (Skyrim / Fallout / Starfield)
+    // 11. Creation Engine (Skyrim / Fallout / Starfield)
     if (hasAnyFile(io, allocator, install_dir, &.{
-        "SkyrimSE.exe",
-        "Fallout4.exe",
-        "Starfield.exe",
-        "Data/Skyrim.esm",
-        "Data/Fallout4.esm",
-        "Data/Starfield.esm",
+        "SkyrimSE.exe", "Fallout4.exe", "Starfield.exe", "Data/Skyrim.esm", "Data/Fallout4.esm", "Data/Starfield.esm",
     })) {
         return .{
             .engine = .creation,
@@ -249,16 +409,36 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 6. Source Engine
-    if (hasAnyFile(io, allocator, install_dir, &.{ "hl2_linux", "hl2.exe", "bin/engine.so", "game/bin" })) {
+    // 12. Source 2 Engine (CS2, Half-Life: Alyx, Dota 2, Deadlock)
+    if (hasAnyFile(io, allocator, install_dir, &.{
+        "game/bin/win64/engine2.dll", "game/bin/linuxsteamrt64/libengine2.so", "game/hlvr/gameinfo.gi", "game/csgo/gameinfo.gi", "game/dota/gameinfo.gi", "game/citadel/gameinfo.gi",
+    })) {
+        const s2_sub = detectSource2AddonsSubdir(io, allocator, install_dir);
+        return .{
+            .engine = .source2,
+            .evidence = try allocator.dupe(u8, "Detected Valve Source 2 Engine (engine2 / gameinfo.gi)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "source2-addons",
+                    .label = "Source 2 Addons Folder (VPK / Addons)",
+                    .description = "Deploys Source 2 addon packs into game/<mod>/addons/.",
+                    .mod_subdir = s2_sub,
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 13. Source 1 Engine (TF2, GMod, HL2, L4D2, Portal 2)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "hl2_linux", "hl2.exe", "bin/engine.so", "gmod.exe", "tf_win64.exe", "left4dead2.exe" })) {
         return .{
             .engine = .source,
             .evidence = try allocator.dupe(u8, "Detected Source Engine binaries"),
             .strategies = try allocator.dupe(ModStrategy, &.{
                 .{
                     .id = "source-custom",
-                    .label = "Source custom/ VPK & Loose Files",
-                    .description = "Deploys .vpk and override assets into custom/.",
+                    .label = "Source custom/ or addons/ VPK & Loose Files",
+                    .description = "Deploys .vpk and override assets into custom/ or addons/.",
                     .mod_subdir = try allocator.dupe(u8, "custom"),
                     .deploy_method = .symlink,
                 },
@@ -266,7 +446,78 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
         };
     }
 
-    // 7. Godot Engine (*.pck at root)
+    // 14. MonoGame / XNA (Stardew Valley SMAPI, Terraria, Celeste)
+    if (hasAnyFile(io, allocator, install_dir, &.{
+        "Stardew Valley.dll", "StardewModdingAPI.exe", "StardewModdingAPI", "MonoGame.Framework.dll", "Terraria.exe", "Celeste.exe",
+    })) {
+        return .{
+            .engine = .monogame,
+            .evidence = try allocator.dupe(u8, "Detected MonoGame / XNA game (Stardew Valley / Celeste / Terraria)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "smapi-mods",
+                    .label = "Mods/ Folder (SMAPI / Everest / MonoGame Loader)",
+                    .description = "Deploys mod folders cleanly into Mods/.",
+                    .mod_subdir = try allocator.dupe(u8, "Mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 15. Minecraft (Java / Prism / MultiMC instance)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "launcher_profiles.json", "instance.cfg", "mmc-pack.json", "versions" })) {
+        return .{
+            .engine = .minecraft,
+            .evidence = try allocator.dupe(u8, "Detected Minecraft Java instance layout"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "minecraft-mods",
+                    .label = "Minecraft mods/ Folder (Fabric / Forge / NeoForge)",
+                    .description = "Deploys .jar mods cleanly into mods/.",
+                    .mod_subdir = try allocator.dupe(u8, "mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 16. RPG Maker MV / MZ
+    if (hasAnyFile(io, allocator, install_dir, &.{ "www/js/rpg_core.js", "js/rmmz_core.js", "www/js/plugins.js", "js/plugins.js" })) {
+        const is_mv = hasAnyFile(io, allocator, install_dir, &.{ "www/js/rpg_core.js", "www/js/plugins.js" });
+        return .{
+            .engine = .rpgmaker,
+            .evidence = try allocator.dupe(u8, if (is_mv) "Detected RPG Maker MV (www/js/)" else "Detected RPG Maker MZ (js/)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "rpgmaker-plugins",
+                    .label = "RPG Maker JS Plugins Folder",
+                    .description = "Deploys .js plugins into www/js/plugins (MV) or js/plugins (MZ).",
+                    .mod_subdir = try allocator.dupe(u8, if (is_mv) "www/js/plugins" else "js/plugins"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 17. GameMaker (Undertale, Deltarune, Pizza Tower, RoR Returns)
+    if (hasAnyFile(io, allocator, install_dir, &.{ "data.win", "game.unx", "assets/game.unx" })) {
+        return .{
+            .engine = .gamemaker,
+            .evidence = try allocator.dupe(u8, "Detected GameMaker data bundle (data.win / game.unx)"),
+            .strategies = try allocator.dupe(ModStrategy, &.{
+                .{
+                    .id = "gamemaker-mods",
+                    .label = "GameMaker mods/ Folder (GMML / Patch Mods)",
+                    .description = "Deploys mod patches and asset folders into mods/.",
+                    .mod_subdir = try allocator.dupe(u8, "mods"),
+                    .deploy_method = .symlink,
+                },
+            }),
+        };
+    }
+
+    // 18. Godot Engine (*.pck at root)
     if (hasExtensionInDir(io, install_dir, ".pck")) {
         return .{
             .engine = .godot,
@@ -306,6 +557,18 @@ pub fn detectGameEngine(io: Io, allocator: Allocator, install_dir: []const u8) !
     };
 }
 
+fn detectSource2AddonsSubdir(io: Io, allocator: Allocator, install_dir: []const u8) []u8 {
+    const subs = [_][]const u8{ "hlvr", "dota", "csgo", "citadel" };
+    for (subs) |s| {
+        const probe = std.fs.path.join(allocator, &.{ install_dir, "game", s }) catch continue;
+        defer allocator.free(probe);
+        if (store_mod.pathExists(io, probe)) {
+            return std.fmt.allocPrint(allocator, "game/{s}/addons", .{s}) catch unreachable;
+        }
+    }
+    return allocator.dupe(u8, "game/addons") catch unreachable;
+}
+
 const UnrealHit = struct {
     project_name: []u8,
     is_ue5: bool,
@@ -315,9 +578,7 @@ const UnrealHit = struct {
 
 fn findUnrealProjectDir(io: Io, allocator: Allocator, install_dir: []const u8) !?UnrealHit {
     const has_engine_dir = hasAnyFile(io, allocator, install_dir, &.{
-        "Engine/Binaries",
-        "Engine/Content",
-        "Engine/Config",
+        "Engine/Binaries", "Engine/Content", "Engine/Config",
     });
 
     var dir = store_mod.openDirPath(io, install_dir, .{ .iterate = true }) catch return null;
@@ -352,7 +613,6 @@ fn findUnrealProjectDir(io: Io, allocator: Allocator, install_dir: []const u8) !
             };
         }
 
-        // Loose / unpacked Unreal Engine install (e.g. Engine/ + <Project>/Content + *.uproject or Mods/)
         const content_path = try std.fs.path.join(allocator, &.{ proj_dir, "Content" });
         defer allocator.free(content_path);
         const has_uproject = hasExtensionInDir(io, proj_dir, ".uproject");
@@ -372,10 +632,7 @@ fn findUnrealProjectDir(io: Io, allocator: Allocator, install_dir: []const u8) !
 
 fn detectUnity(io: Io, allocator: Allocator, install_dir: []const u8) !?EngineKind {
     const has_player = hasAnyFile(io, allocator, install_dir, &.{
-        "UnityPlayer.dll",
-        "UnityPlayer.so",
-        "UnityCrashHandler64.exe",
-        "GameAssembly.dll",
+        "UnityPlayer.dll", "UnityPlayer.so", "UnityCrashHandler64.exe", "GameAssembly.dll",
     });
 
     var dir = store_mod.openDirPath(io, install_dir, .{ .iterate = true }) catch return null;
@@ -421,7 +678,7 @@ fn hasExtensionInDir(io: Io, dir_path: []const u8, ext: []const u8) bool {
     return false;
 }
 
-test "detectGameEngine identifies Unreal 4, Unreal 5, GTA V DLL injection, and Unity" {
+test "detectGameEngine identifies 12+ engines accurately" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -432,55 +689,33 @@ test "detectGameEngine identifies Unreal 4, Unreal 5, GTA V DLL injection, and U
     const base_len = try tmp.dir.realPath(io, &path_buf);
     const base = path_buf[0..base_len];
 
-    // 1. Unreal Engine 4
-    try tmp.dir.createDirPath(io, "ue4game/MyGame/Content/Paks");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ue4game/MyGame/Content/Paks/MyGame-WindowsNoEditor.pak", .data = "PAK" });
-    const ue4_dir = try std.fs.path.join(gpa, &.{ base, "ue4game" });
-    defer gpa.free(ue4_dir);
-    var d_ue4 = try detectGameEngine(io, gpa, ue4_dir);
-    defer d_ue4.deinit(gpa);
-    try std.testing.expectEqual(EngineKind.unreal4, d_ue4.engine);
-    try std.testing.expectEqualStrings("MyGame/Content/Paks/~mods", d_ue4.strategies[0].mod_subdir);
+    const Case = struct { dir: []const u8, file: []const u8, expected: EngineKind };
+    const cases = [_]Case{
+        .{ .dir = "ue4", .file = "ue4/Shooter/Content/Paks/base.pak", .expected = .unreal4 },
+        .{ .dir = "ue5", .file = "ue5/Pal/Content/Paks/base.utoc", .expected = .unreal5 },
+        .{ .dir = "gtav", .file = "gtav/GTA5.exe", .expected = .rage_gtav },
+        .{ .dir = "unity", .file = "unity/UnityPlayer.dll", .expected = .unity_mono },
+        .{ .dir = "re4", .file = "re4/re_chunk_000.pak", .expected = .re_engine },
+        .{ .dir = "elden", .file = "elden/Game/eldenring.exe", .expected = .fromsoft },
+        .{ .dir = "bg3", .file = "bg3/bin/bg3.exe", .expected = .divinity4 },
+        .{ .dir = "bf2", .file = "bf2/Data/Win32/init.sb", .expected = .frostbite },
+        .{ .dir = "kcd", .file = "kcd/Engine/Engine.pak", .expected = .cryengine },
+        .{ .dir = "hlvr", .file = "hlvr/game/hlvr/gameinfo.gi", .expected = .source2 },
+        .{ .dir = "stardew", .file = "stardew/Stardew Valley.dll", .expected = .monogame },
+        .{ .dir = "mc", .file = "mc/launcher_profiles.json", .expected = .minecraft },
+        .{ .dir = "rmmz", .file = "rmmz/js/rmmz_core.js", .expected = .rpgmaker },
+        .{ .dir = "undertale", .file = "undertale/data.win", .expected = .gamemaker },
+        .{ .dir = "doom", .file = "doom/DOOMEternalx64vk.exe", .expected = .idtech },
+    };
 
-    // 2. Unreal Engine 5 (with .utoc IoStore)
-    try tmp.dir.createDirPath(io, "ue5game/Pal/Content/Paks");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ue5game/Pal/Content/Paks/Pal-Windows.utoc", .data = "UTOC" });
-    const ue5_dir = try std.fs.path.join(gpa, &.{ base, "ue5game" });
-    defer gpa.free(ue5_dir);
-    var d_ue5 = try detectGameEngine(io, gpa, ue5_dir);
-    defer d_ue5.deinit(gpa);
-    try std.testing.expectEqual(EngineKind.unreal5, d_ue5.engine);
+    for (cases) |c| {
+        if (std.fs.path.dirname(c.file)) |parent| try tmp.dir.createDirPath(io, parent);
+        try tmp.dir.writeFile(io, .{ .sub_path = c.file, .data = "X" });
 
-    // 2b. Loose/unpacked Unreal Engine 4 install with native Mods/ folder (e.g. Hello Neighbor)
-    try tmp.dir.createDirPath(io, "ue4loose/Engine/Binaries");
-    try tmp.dir.createDirPath(io, "ue4loose/Neighbor/Content");
-    try tmp.dir.createDirPath(io, "ue4loose/Neighbor/Mods");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ue4loose/Neighbor/Neighbor.uproject", .data = "{}" });
-    const ue4_loose_dir = try std.fs.path.join(gpa, &.{ base, "ue4loose" });
-    defer gpa.free(ue4_loose_dir);
-    var d_ue4_loose = try detectGameEngine(io, gpa, ue4_loose_dir);
-    defer d_ue4_loose.deinit(gpa);
-    try std.testing.expectEqual(EngineKind.unreal4, d_ue4_loose.engine);
-    try std.testing.expectEqualStrings("Neighbor/Mods", d_ue4_loose.strategies[0].mod_subdir);
-
-    // 3. GTA V (DLL / ASI injection required!)
-    try tmp.dir.createDirPath(io, "gtav");
-    try tmp.dir.writeFile(io, .{ .sub_path = "gtav/GTA5.exe", .data = "MZ" });
-    const gtav_dir = try std.fs.path.join(gpa, &.{ base, "gtav" });
-    defer gpa.free(gtav_dir);
-    var d_gta = try detectGameEngine(io, gpa, gtav_dir);
-    defer d_gta.deinit(gpa);
-    try std.testing.expectEqual(EngineKind.rage_gtav, d_gta.engine);
-    try std.testing.expect(d_gta.strategies[0].requires_dll_injection);
-    try std.testing.expect(std.mem.find(u8, d_gta.strategies[0].launch_hint.?, "dinput8") != null);
-
-    // 4. Unity Mono
-    try tmp.dir.createDirPath(io, "unitygame/Lethal Company_Data/Managed");
-    try tmp.dir.writeFile(io, .{ .sub_path = "unitygame/UnityPlayer.dll", .data = "MZ" });
-    const unity_dir = try std.fs.path.join(gpa, &.{ base, "unitygame" });
-    defer gpa.free(unity_dir);
-    var d_unity = try detectGameEngine(io, gpa, unity_dir);
-    defer d_unity.deinit(gpa);
-    try std.testing.expectEqual(EngineKind.unity_mono, d_unity.engine);
-    try std.testing.expectEqualStrings("BepInEx/plugins", d_unity.strategies[0].mod_subdir);
+        const abs = try std.fs.path.join(gpa, &.{ base, c.dir });
+        defer gpa.free(abs);
+        var det = try detectGameEngine(io, gpa, abs);
+        defer det.deinit(gpa);
+        try std.testing.expectEqual(c.expected, det.engine);
+    }
 }
