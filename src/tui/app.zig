@@ -810,7 +810,7 @@ fn renderGameMenu(
     try writer.writeAll("\x1b[1;30;46m");
     try term_mod.writeClipped(writer, hdr, title_w);
     if (cols > btn.len) {
-        try writer.writeAll("\x1b[1;37;44m");
+        try writer.writeAll("\x1b[1;30;47m");
         try writer.writeAll(btn);
     }
     try writer.writeAll("\x1b[0m");
@@ -1015,7 +1015,7 @@ fn renderMain(
         sync_str,
     }) catch " graft ";
 
-    try writer.writeAll("\x1b[1;37;44m");
+    try writer.writeAll("\x1b[1;30;47m");
     try writer.writeAll(back_btn);
     try writer.writeAll("\x1b[1;30;46m");
     try term_mod.writeClipped(writer, hdr, rem_w);
@@ -1044,7 +1044,7 @@ fn renderMain(
         std.fmt.bufPrint(&left_hdr_buf, " Mods ({d}/{d})  /{s}", .{ enabled_count, profile.mods.len, filter_text }) catch " Mods"
     else
         std.fmt.bufPrint(&left_hdr_buf, " Mods ({d}/{d} enabled)", .{ enabled_count, profile.mods.len }) catch " Mods";
-    try writer.writeAll("\x1b[1;37;44m");
+    try writer.writeAll("\x1b[1;30;47m");
     try term_mod.writeClipped(writer, left_hdr, left_w);
     try writer.writeAll("\x1b[0m│");
 
@@ -1059,7 +1059,7 @@ fn renderMain(
         plan.deploy_files.len + plan.remove_managed.len,
         if (active_tab == .diff) "]" else " ",
     }) catch " Inspector";
-    try writer.writeAll("\x1b[1;37;44m");
+    try writer.writeAll("\x1b[1;30;47m");
     try term_mod.writeClipped(writer, right_hdr, right_w);
     try writer.writeAll("\x1b[0m");
 

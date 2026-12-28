@@ -13,9 +13,12 @@ const providers = @import("providers.zig");
 const archive = @import("archive.zig");
 const planner = @import("planner.zig");
 const deployer = @import("deployer.zig");
+const pack = @import("pack.zig");
+const verify = @import("verify.zig");
+const nxm = @import("nxm.zig");
 const tui = @import("tui/app.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 pub fn run(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -88,6 +91,12 @@ pub fn run(init: std.process.Init) !void {
         try handlePurge(gpa, store, args[1..], json_mode, out, err_out);
     } else if (std.mem.eql(u8, cmd, "status")) {
         try handleStatus(gpa, store, args[1..], json_mode, out, err_out);
+    } else if (std.mem.eql(u8, cmd, "verify")) {
+        try handleVerify(gpa, store, args[1..], json_mode, out, err_out);
+    } else if (std.mem.eql(u8, cmd, "pack")) {
+        try handlePack(gpa, store, args[1..], json_mode, out, err_out);
+    } else if (std.mem.eql(u8, cmd, "nxm")) {
+        try handleNxm(io, gpa, init.environ_map, args[1..], json_mode, out, err_out);
     } else {
         try err_out.print("error: unknown command '{s}' (run 'graft --help')\n", .{cmd});
         return error.InvalidArguments;
@@ -1031,6 +1040,139 @@ fn handleStatus(
     }
 }
 
+fn handleVerify(
+    gpa: Allocator,
+    store: store_mod.Store,
+    args: []const []const u8,
+    json_mode: bool,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    const slug = findFlagValue(args, "--game") orelse {
+        try err_out.writeAll("error: --game <slug> is required\n");
+        return error.InvalidArguments;
+    };
+    const do_repair = hasFlag(args, "--repair");
+
+    const parsed_game = try store.loadGame(gpa, slug);
+    defer parsed_game.deinit();
+    const game = parsed_game.value;
+
+    var report = try verify.verifyDeployment(store, gpa, game);
+    defer report.deinit(gpa);
+
+    if (do_repair and !report.isHealthy()) {
+        const parsed_prof = try store.loadProfile(gpa, slug, game.active_profile);
+        defer parsed_prof.deinit();
+        var loaded = try loadAllMods(gpa, store, slug);
+        defer loaded.deinit(gpa);
+
+        // Force clean re-deploy by purging and re-applying active profile
+        _ = try deployer.purgeGame(store, gpa, game);
+        const sum = try deployer.deployProfile(store, gpa, game, parsed_prof.value, &loaded.map);
+        try out.print("Repaired '{s}': re-deployed {d} file(s).\n", .{ slug, sum.deployed });
+        return;
+    }
+
+    if (json_mode) {
+        try std.json.Stringify.value(report, .{ .whitespace = .indent_2 }, out);
+        try out.writeByte('\n');
+    } else if (report.isHealthy()) {
+        try out.print("OK: Verified {d}/{d} deployed file(s) for '{s}' — zero issues.\n", .{ report.ok, report.checked, slug });
+    } else {
+        try out.print("Found {d} integrity issue(s) out of {d} deployed file(s) for '{s}':\n", .{ report.issues.len, report.checked, slug });
+        for (report.issues) |iss| {
+            try out.print("  [{s}] {s} (mod={s})\n", .{ iss.kind.label(), iss.rel_path, iss.mod_id });
+        }
+        try out.print("Run 'graft verify --game {s} --repair' to restore missing/modified files.\n", .{slug});
+    }
+}
+
+fn handlePack(
+    gpa: Allocator,
+    store: store_mod.Store,
+    args: []const []const u8,
+    json_mode: bool,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    if (args.len < 2) {
+        try err_out.writeAll("usage: graft pack <export|import> <file.graftpack.json> --game <slug>\n");
+        return error.InvalidArguments;
+    }
+    const sub = args[0];
+    const pack_path = args[1];
+    const slug = findFlagValue(args[2..], "--game") orelse {
+        try err_out.writeAll("error: --game <slug> is required\n");
+        return error.InvalidArguments;
+    };
+
+    if (std.mem.eql(u8, sub, "export")) {
+        const count = try pack.exportModpack(store, gpa, slug, pack_path);
+        try out.print("Exported modpack ({d} mods) to '{s}'.\n", .{ count, pack_path });
+    } else if (std.mem.eql(u8, sub, "import")) {
+        var rep = try pack.importModpack(store, gpa, slug, pack_path);
+        defer rep.deinit(gpa);
+        if (json_mode) {
+            try std.json.Stringify.value(rep, .{ .whitespace = .indent_2 }, out);
+            try out.writeByte('\n');
+        } else {
+            try out.print("Imported modpack into '{s}': matched {d} installed mod(s), {d} missing.\n", .{
+                slug, rep.matched, rep.missing.len,
+            });
+            for (rep.missing) |m| try out.print("  missing: {s}\n", .{m});
+            try out.print("Run 'graft deploy --game {s}' to apply the imported load order.\n", .{slug});
+        }
+    } else {
+        try err_out.print("error: unknown pack subcommand '{s}' (expected export|import)\n", .{sub});
+        return error.InvalidArguments;
+    }
+}
+
+fn handleNxm(
+    io: Io,
+    gpa: Allocator,
+    environ: *const std.process.Environ.Map,
+    args: []const []const u8,
+    json_mode: bool,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    if (args.len == 0) {
+        try err_out.writeAll("usage: graft nxm <parse|open|install-handler> [nxm://...]\n");
+        return error.InvalidArguments;
+    }
+    const sub = args[0];
+    if (std.mem.eql(u8, sub, "install-handler")) {
+        const exec_cmd = findFlagValue(args[1..], "--exec") orelse "graft";
+        const desktop = try nxm.installDesktopHandler(io, gpa, environ, exec_cmd);
+        defer gpa.free(desktop);
+        try out.print("Installed nxm:// desktop handler at:\n  {s}\n", .{desktop});
+        try out.writeAll("Activate it with: xdg-mime default graft-nxm.desktop x-scheme-handler/nxm\n");
+    } else if (std.mem.eql(u8, sub, "parse") or std.mem.eql(u8, sub, "open")) {
+        if (args.len < 2) {
+            try err_out.writeAll("usage: graft nxm parse <nxm://domain/mods/<id>/files/<id>>\n");
+            return error.InvalidArguments;
+        }
+        var link = try nxm.parseNxmUri(gpa, args[1]);
+        defer link.deinit(gpa);
+        if (json_mode) {
+            try std.json.Stringify.value(link, .{ .whitespace = .indent_2 }, out);
+            try out.writeByte('\n');
+        } else {
+            try out.print("NXM Link:\n  Domain  : {s}\n  Mod ID  : {d}\n  File ID : {d}\n", .{
+                link.domain, link.mod_id, link.file_id,
+            });
+            try out.print("Install via: graft remote install {d} --game <slug> --provider nexus --domain {s} --file-id {d} --enable\n", .{
+                link.mod_id, link.domain, link.file_id,
+            });
+        }
+    } else {
+        try err_out.print("error: unknown nxm subcommand '{s}'\n", .{sub});
+        return error.InvalidArguments;
+    }
+}
+
 const LoadedMods = struct {
     parsed: std.ArrayList(std.json.Parsed(model.ModMeta)),
     map: std.StringHashMapUnmanaged(model.ModMeta),
@@ -1099,6 +1241,9 @@ fn printHelp(out: *Io.Writer) !void {
         \\  graft deploy --game <s> [--dry-run]     Deploy active profile (backs up vanilla)
         \\  graft purge --game <s>                  Unlink mods & restore vanilla backups
         \\  graft status --game <s>                 Show deployed vs pending status
+        \\  graft verify --game <s> [--repair]      Verify deployed symlinks & SHA-256 integrity
+        \\  graft pack export|import <file> --game <s>  Share or import modpack load orders
+        \\  graft nxm install-handler|parse <uri>   Register or parse Nexus nxm:// links
         \\
         \\GLOBAL FLAGS:
         \\  --json                                  Emit machine-readable JSON output

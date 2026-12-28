@@ -183,6 +183,9 @@ graft remote install 12604 --game skyrim-se --provider nexus --domain skyrimspec
 - `graft remote search|info|install --provider thunderstore|nexus ...`
 - `graft profile list|create|switch|delete [name] --game <s>`
 - `graft conflicts --game <s>` | `deploy --game <s> [--dry-run]` | `purge --game <s>` | `status --game <s>`
+- `graft verify --game <s> [--repair]` (symlink & SHA-256 integrity audit)
+- `graft pack export|import <file.graftpack.json> --game <s>` (shareable modpack load orders)
+- `graft nxm install-handler|parse <nxm://...>` (Nexus Mods desktop URI handler)
 
 </details>
 

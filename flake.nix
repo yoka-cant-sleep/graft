@@ -18,7 +18,7 @@
       mkGraft = { target ? null }:
         pkgs.stdenvNoCC.mkDerivation {
           pname = "graft";
-          version = "0.2.0";
+          version = "0.3.0";
           src = self;
 
           nativeBuildInputs = [ pkgs.zig ];
@@ -68,7 +68,7 @@ EOF
         chmod +x "$out/AppRun" "$out/usr/bin/graft"
       '';
 
-      graftAppImage = pkgs.runCommand "graft-0.1.0-x86_64.AppImage"
+      graftAppImage = pkgs.runCommand "graft-0.3.0-x86_64.AppImage"
         {
           nativeBuildInputs = [ pkgs.squashfsTools ];
         }
