@@ -3,6 +3,7 @@ pub const model = @import("model.zig");
 pub const presets = @import("presets.zig");
 pub const store = @import("store.zig");
 pub const steam = @import("steam.zig");
+pub const steam_launch = @import("steam_launch.zig");
 pub const engine = @import("engine.zig");
 pub const setup = @import("setup.zig");
 pub const providers = @import("providers.zig");

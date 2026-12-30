@@ -182,7 +182,8 @@ graft remote install 12604 --game skyrim-se --provider nexus --domain skyrimspec
 - `graft mod install <archive> --game <s> [--enable]` | `list` | `enable` | `disable` | `move <id> --to <pos>` | `remove`
 - `graft remote search|info|install --provider thunderstore|nexus ...`
 - `graft profile list|create|switch|delete [name] --game <s>`
-- `graft conflicts --game <s>` | `deploy --game <s> [--dry-run]` | `purge --game <s>` | `status --game <s>`
+- `graft conflicts --game <s>` | `deploy --game <s> [--dry-run] [--apply-steam]` | `purge --game <s>` | `status --game <s>`
+- `graft launch-options --game <s> [--apply] [--extra-dll <name>]` (auto-detects proxy/injection DLL mods and writes `WINEDLLOVERRIDES="...=n,b" %command%` directly into Steam's `localconfig.vdf` with backup & flag merging)
 - `graft verify --game <s> [--repair]` (symlink & SHA-256 integrity audit)
 - `graft pack export|import <file.graftpack.json> --game <s>` (shareable modpack load orders)
 - `graft nxm install-handler|parse <nxm://...>` (Nexus Mods desktop URI handler)

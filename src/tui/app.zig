@@ -5,6 +5,7 @@ const model = @import("../model.zig");
 const planner = @import("../planner.zig");
 const deployer = @import("../deployer.zig");
 const steam = @import("../steam.zig");
+const steam_launch = @import("../steam_launch.zig");
 const setup = @import("../setup.zig");
 const store_mod = @import("../store.zig");
 const term_mod = @import("term.zig");
@@ -25,6 +26,7 @@ const ConfirmAction = enum {
     deploy,
     purge,
     bootstrap,
+    apply_steam_launch,
 };
 
 const CardRect = struct {
@@ -398,6 +400,35 @@ pub fn run(
                             };
                             defer outcome.deinit(allocator);
                             status_msg = std.fmt.bufPrint(&status_msg_buf, "{s}", .{outcome.message}) catch "Setup complete!";
+                        } else if (confirm == .apply_steam_launch) {
+                            var dll_scan = steam_launch.detectRequiredDllOverrides(io, allocator, game, current_profile, &mods_map, &.{}) catch |err| {
+                                status_msg = std.fmt.bufPrint(&status_msg_buf, "DLL scan failed: {s}", .{@errorName(err)}) catch "Scan failed";
+                                confirm = .none;
+                                continue;
+                            };
+                            defer dll_scan.deinit(allocator);
+
+                            if (dll_scan.dlls.len == 0) {
+                                status_msg = "No proxy/injection DLL mods detected for this game.";
+                            } else if (game.steam_app_id) |aid| {
+                                var patch_res = steam_launch.applyToSteamLocalConfig(io, allocator, environ, aid, dll_scan.dlls) catch |err| {
+                                    status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam update failed: {s}", .{@errorName(err)}) catch "Steam update failed";
+                                    confirm = .none;
+                                    continue;
+                                };
+                                defer patch_res.deinit(allocator);
+
+                                var updated_g = game;
+                                updated_g.launch_hint = patch_res.final_launch_options;
+                                store.saveGame(allocator, updated_g) catch {};
+
+                                status_msg = if (patch_res.steam_running)
+                                    std.fmt.bufPrint(&status_msg_buf, "Wrote Steam Launch Options (close Steam & press L again if Steam resets it): {s}", .{patch_res.final_launch_options}) catch "Updated Steam Launch Options."
+                                else
+                                    std.fmt.bufPrint(&status_msg_buf, "Updated Steam Launch Options: {s}", .{patch_res.final_launch_options}) catch "Updated Steam Launch Options.";
+                            } else {
+                                status_msg = "Non-Steam game: copy Launch hint from Files tab manually.";
+                            }
                         }
                         confirm = .none;
                     } else {
@@ -541,6 +572,7 @@ pub fn run(
                 'd' => confirm = .deploy,
                 'u' => confirm = .purge,
                 'B' => confirm = .bootstrap,
+                'L' => confirm = .apply_steam_launch,
                 's' => {
                     const imported = steam.scanAndImportSteam(io, allocator, environ, store, false) catch |err| {
                         status_msg = std.fmt.bufPrint(&status_msg_buf, "Steam scan failed: {s}", .{@errorName(err)}) catch "Scan failed";
@@ -1129,6 +1161,7 @@ fn renderMain(
                 "   d                           Deploy active profile",
                 "   u                           Purge game back to vanilla",
                 "   B / Click top-right button  Install BepInEx or Create Unreal Paks/~mods",
+                "   L                           Auto-write DLL WINEDLLOVERRIDES into Steam Launch Options",
                 "   p                           Cycle active profile",
                 "   s                           Scan Steam for new games",
                 "   /                           Filter mods by name",
@@ -1218,6 +1251,7 @@ fn renderMain(
         .deploy => " CONFIRM DEPLOY: Apply active profile to game directory? [y/N] ",
         .purge => " CONFIRM PURGE: Remove all deployed mods and restore vanilla backups? [y/N] ",
         .bootstrap => std.fmt.bufPrint(&confirm_buf, " CONFIRM SETUP: {s} for '{s}'? [y/N] ", .{ setup_status.action_label, game.name }) catch " CONFIRM SETUP? [y/N] ",
+        .apply_steam_launch => std.fmt.bufPrint(&confirm_buf, " CONFIRM STEAM LAUNCH: Auto-detect DLL mods & write WINEDLLOVERRIDES into Steam for '{s}'? [y/N] ", .{game.name}) catch " CONFIRM STEAM LAUNCH? [y/N] ",
         .none => status_msg,
     };
     if (confirm != .none) {

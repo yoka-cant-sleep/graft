@@ -7,6 +7,7 @@ const paths = @import("paths.zig");
 const presets = @import("presets.zig");
 const store_mod = @import("store.zig");
 const steam = @import("steam.zig");
+const steam_launch = @import("steam_launch.zig");
 const engine = @import("engine.zig");
 const setup = @import("setup.zig");
 const providers = @import("providers.zig");
@@ -86,7 +87,9 @@ pub fn run(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "conflicts")) {
         try handleConflicts(gpa, store, args[1..], json_mode, out, err_out);
     } else if (std.mem.eql(u8, cmd, "deploy")) {
-        try handleDeploy(gpa, store, args[1..], json_mode, out, err_out);
+        try handleDeploy(io, gpa, init.environ_map, store, args[1..], json_mode, out, err_out);
+    } else if (std.mem.eql(u8, cmd, "launch-options")) {
+        try handleLaunchOptions(io, gpa, init.environ_map, store, args[1..], json_mode, out, err_out);
     } else if (std.mem.eql(u8, cmd, "purge")) {
         try handlePurge(gpa, store, args[1..], json_mode, out, err_out);
     } else if (std.mem.eql(u8, cmd, "status")) {
@@ -884,7 +887,9 @@ fn handleConflicts(
 }
 
 fn handleDeploy(
+    io: Io,
     gpa: Allocator,
+    environ: *const std.process.Environ.Map,
     store: store_mod.Store,
     args: []const []const u8,
     json_mode: bool,
@@ -896,6 +901,7 @@ fn handleDeploy(
         return error.InvalidArguments;
     };
     const dry_run = hasFlag(args, "--dry-run");
+    const apply_steam = hasFlag(args, "--apply-steam");
 
     const parsed_game = try store.loadGame(gpa, slug);
     defer parsed_game.deinit();
@@ -927,6 +933,17 @@ fn handleDeploy(
     }
 
     const summary = try deployer.deployProfile(store, gpa, game, parsed_prof.value, &loaded.map);
+
+    // Auto-detect any DLL mods & update launch_hint (and Steam localconfig.vdf if --apply-steam)
+    var dll_scan = try steam_launch.detectRequiredDllOverrides(io, gpa, game, parsed_prof.value, &loaded.map, &.{});
+    defer dll_scan.deinit(gpa);
+
+    if (dll_scan.dlls.len > 0) {
+        var updated_game = game;
+        updated_game.launch_hint = dll_scan.launch_options;
+        try store.saveGame(gpa, updated_game);
+    }
+
     if (json_mode) {
         try std.json.Stringify.value(summary, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');
@@ -934,8 +951,124 @@ fn handleDeploy(
         try out.print("Deployed '{s}' (profile={s}): deployed={d}, unchanged={d}, removed={d}, backed_up={d}, restored={d}\n", .{
             game.slug, game.active_profile, summary.deployed, summary.unchanged, summary.removed, summary.backed_up, summary.restored,
         });
-        if (game.launch_hint) |hint| {
+        if (dll_scan.dlls.len > 0) {
+            try out.print("Detected DLL override(s) needed: {s}\n", .{dll_scan.launch_options});
+            if (apply_steam) {
+                if (game.steam_app_id) |aid| {
+                    var patch_res = try steam_launch.applyToSteamLocalConfig(io, gpa, environ, aid, dll_scan.dlls);
+                    defer patch_res.deinit(gpa);
+                    try out.print("Updated Steam Launch Options ({d} localconfig.vdf file(s)): {s}\n", .{
+                        patch_res.files_updated, patch_res.final_launch_options,
+                    });
+                    if (patch_res.steam_running) {
+                        try out.writeAll("Warning: Steam is currently running — close Steam and re-run '--apply-steam' if Steam overwrites localconfig.vdf on exit.\n");
+                    }
+                } else {
+                    try out.writeAll("Note: Game has no Steam AppID; copy the Launch Options above manually.\n");
+                }
+            } else {
+                try out.print("Tip: Run 'graft launch-options --game {s} --apply' (or press 'L' in TUI) to write this directly into Steam!\n", .{game.slug});
+            }
+        } else if (game.launch_hint) |hint| {
             try out.print("Launch Hint: {s}\n", .{hint});
+        }
+    }
+}
+
+fn handleLaunchOptions(
+    io: Io,
+    gpa: Allocator,
+    environ: *const std.process.Environ.Map,
+    store: store_mod.Store,
+    args: []const []const u8,
+    json_mode: bool,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    const slug = findFlagValue(args, "--game") orelse (if (args.len >= 1 and !std.mem.startsWith(u8, args[0], "-")) args[0] else null) orelse {
+        try err_out.writeAll("usage: graft launch-options --game <slug> [--apply] [--extra-dll <name>]\n");
+        return error.InvalidArguments;
+    };
+    const do_apply = hasFlag(args, "--apply");
+
+    var extra_dlls: std.ArrayList([]const u8) = .empty;
+    defer extra_dlls.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--extra-dll") and i + 1 < args.len) {
+            try extra_dlls.append(gpa, args[i + 1]);
+            i += 1;
+        }
+    }
+
+    const parsed_game = try store.loadGame(gpa, slug);
+    defer parsed_game.deinit();
+    const game = parsed_game.value;
+
+    const parsed_prof = try store.loadProfile(gpa, slug, game.active_profile);
+    defer parsed_prof.deinit();
+
+    var loaded = try loadAllMods(gpa, store, slug);
+    defer loaded.deinit(gpa);
+
+    var scan = try steam_launch.detectRequiredDllOverrides(io, gpa, game, parsed_prof.value, &loaded.map, extra_dlls.items);
+    defer scan.deinit(gpa);
+
+    if (scan.dlls.len == 0) {
+        if (json_mode) {
+            try out.writeAll("{\"dlls\":[],\"launch_options\":\"\"}\n");
+        } else {
+            try out.print("No proxy/injection DLL mods detected for '{s}'. Pass --extra-dll <name> to add one manually.\n", .{slug});
+        }
+        return;
+    }
+
+    // Keep game.launch_hint updated with the computed DLL overrides
+    var updated = game;
+    updated.launch_hint = scan.launch_options;
+    try store.saveGame(gpa, updated);
+
+    if (do_apply) {
+        const app_id = game.steam_app_id orelse {
+            try err_out.print("error: '{s}' does not have a Steam AppID (non-Steam game). Set this manually:\n  {s}\n", .{ slug, scan.launch_options });
+            return error.NoSteamAppId;
+        };
+        var patch_res = try steam_launch.applyToSteamLocalConfig(io, gpa, environ, app_id, scan.dlls);
+        defer patch_res.deinit(gpa);
+
+        if (json_mode) {
+            try std.json.Stringify.value(patch_res, .{ .whitespace = .indent_2 }, out);
+            try out.writeByte('\n');
+        } else {
+            try out.print("Applied Steam Launch Options for '{s}' (AppID {d}) in {d} localconfig.vdf file(s)!\n", .{
+                game.name, app_id, patch_res.files_updated,
+            });
+            try out.print("  DLLs detected : ", .{});
+            for (scan.dlls, 0..) |d, idx| {
+                if (idx > 0) try out.writeAll(", ");
+                try out.writeAll(d);
+            }
+            try out.print("\n  LaunchOptions : {s}\n", .{patch_res.final_launch_options});
+            try out.writeAll("  Backup saved  : localconfig.vdf.graft.bak\n");
+            if (patch_res.steam_running) {
+                try out.writeAll("  Warning: Steam is currently running — close Steam first and re-run if Steam resets Launch Options on exit.\n");
+            }
+        }
+        return;
+    }
+
+    if (json_mode) {
+        try std.json.Stringify.value(scan, .{ .whitespace = .indent_2 }, out);
+        try out.writeByte('\n');
+    } else {
+        try out.print("Detected DLL override(s) for '{s}': ", .{game.name});
+        for (scan.dlls, 0..) |d, idx| {
+            if (idx > 0) try out.writeAll(", ");
+            try out.writeAll(d);
+        }
+        try out.print("\n  Launch Options: {s}\n", .{scan.launch_options});
+        if (game.steam_app_id != null) {
+            try out.print("Run 'graft launch-options --game {s} --apply' to write this straight into Steam!\n", .{slug});
         }
     }
 }
@@ -1238,7 +1371,8 @@ fn printHelp(out: *Io.Writer) !void {
         \\  graft remote install <id|pkg> --game <s> --provider thunderstore|nexus ... [--enable]
         \\  graft profile list|create|switch|delete [name] --game <s>
         \\  graft conflicts --game <s>              Inspect file conflicts & winners
-        \\  graft deploy --game <s> [--dry-run]     Deploy active profile (backs up vanilla)
+        \\  graft deploy --game <s> [--dry-run] [--apply-steam]  Deploy active profile (auto-detects DLL overrides)
+        \\  graft launch-options --game <s> [--apply] [--extra-dll <d>]  Detect & write Steam WINEDLLOVERRIDES
         \\  graft purge --game <s>                  Unlink mods & restore vanilla backups
         \\  graft status --game <s>                 Show deployed vs pending status
         \\  graft verify --game <s> [--repair]      Verify deployed symlinks & SHA-256 integrity
